@@ -6,7 +6,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
@@ -15,7 +15,11 @@ pub const DIRECT_TORRENT_MAGIC_V2: &[u8] = b"\x13BitTorrent proto v2";
 pub const DIRECT_TORRENT_MAGIC_V3: &[u8] = b"\x13BitTorrent proto v3";
 pub const DIRECT_TORRENT_MAGIC: &[u8] = DIRECT_TORRENT_MAGIC_V2;
 pub const PIECE_LENGTH: u64 = 32 * 1024;
-pub const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// Upper bound on a single framed control/metadata message. File content
+/// transfers over DirectTorrent proto v2 stream in 16 KiB BitTorrent piece
+/// blocks and support arbitrarily large files (> 128 MiB / multi-GiB) without
+/// hitting this limit.
+pub const MAX_FRAME: usize = 256 * 1024 * 1024;
 pub const TUNNEL_PACKET_OPEN: u8 = 1;
 pub const TUNNEL_PACKET_ACK: u8 = 2;
 pub const TUNNEL_PACKET_DATA: u8 = 3;
@@ -160,6 +164,12 @@ pub struct FileMetadata {
     pub encrypted_path: Option<Vec<String>>,
     pub encrypted_epart: Option<Vec<u8>>,
     pub encrypted_main: Option<Value>,
+    /// Optional cached SHA-1 of canonical `main` so multi-million-file trees do
+    /// not need to retain decoded `encrypted_main` bencode ASTs in RAM.
+    pub cached_metadata_hash: Option<[u8; 20]>,
+    /// True when this entry belongs to an encrypt-capable share even while
+    /// `encrypted_main`/`encrypted_epart` are kept lazy in SQLite.
+    pub has_encrypted_wire: bool,
 }
 
 impl FileMetadata {
@@ -169,38 +179,36 @@ impl FileMetadata {
     }
 
     pub fn from_path(path: &Path, relative_path: &str, owner: [u8; 20]) -> Result<Self> {
-        use std::io::Read;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let metadata =
             std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-        let mut file =
+        let file =
             std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut piece_hashes = Vec::new();
-        let mut buffer = vec![0_u8; PIECE_LENGTH as usize];
-        loop {
-            let mut filled = 0;
-            while filled < buffer.len() {
-                let count = file
-                    .read(&mut buffer[filled..])
-                    .with_context(|| format!("read {}", path.display()))?;
-                if count == 0 {
-                    break;
-                }
-                filled += count;
-            }
-            if filled == 0 {
-                break;
-            }
-            let digest: [u8; 20] = Sha1::digest(&buffer[..filled]).into();
-            piece_hashes.push(digest);
-            if filled < buffer.len() {
-                break;
-            }
-        }
-        let mtime_seconds = metadata.mtime();
+        let piece_hashes = crate::bcachefs::stream_hash_file_pieces(&file, metadata.len())
+            .with_context(|| format!("hash {}", path.display()))?;
+        Self::from_pieces(
+            relative_path,
+            metadata.len(),
+            metadata.permissions().mode() & 0o7777,
+            metadata.mtime(),
+            piece_hashes,
+            owner,
+        )
+    }
+
+    /// Construct `FileMetadata` from already-computed (or incrementally updated)
+    /// 32 KiB piece SHA-1 hashes without re-reading the file from disk.
+    pub fn from_pieces(
+        relative_path: &str,
+        size: u64,
+        mode: u32,
+        mtime_seconds: i64,
+        piece_hashes: Vec<[u8; 20]>,
+        owner: [u8; 20],
+    ) -> Result<Self> {
         let random_prefix = random_prefix(piece_hashes.len());
-        let file_hash = if metadata.len() == 0 {
+        let file_hash = if size == 0 {
             [0; 20]
         } else {
             standard_file_hash(&piece_hashes)?
@@ -208,8 +216,8 @@ impl FileMetadata {
         Ok(Self {
             relative_path: split_path(relative_path)?,
             entry_type: EntryType::RegularFile,
-            size: metadata.len(),
-            mode: metadata.permissions().mode() & 0o7777,
+            size,
+            mode,
             mtime_seconds,
             time_seconds: mtime_seconds,
             state: EntryState::Active,
@@ -224,6 +232,8 @@ impl FileMetadata {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         })
     }
 
@@ -260,6 +270,8 @@ impl FileMetadata {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         })
     }
 
@@ -274,6 +286,8 @@ impl FileMetadata {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: self.has_encrypted_wire,
             ..self.clone()
         }
     }
@@ -312,6 +326,8 @@ impl FileMetadata {
         self.encrypted_path = Some(encrypted_path);
         self.encrypted_epart = Some(encrypted_epart);
         self.encrypted_main = Some(self.build_encrypted_main()?);
+        self.cached_metadata_hash = None;
+        self.has_encrypted_wire = true;
         Ok(())
     }
 
@@ -339,7 +355,74 @@ impl FileMetadata {
         let torrent_metadata = Value::dict([(b"info".to_vec(), torrent_info)]);
         self.file_hash = Sha1::digest(encode(&torrent_metadata)).into();
         self.encrypted_main = Some(self.build_encrypted_main()?);
+        self.cached_metadata_hash = None;
+        self.has_encrypted_wire = true;
         Ok(())
+    }
+
+    /// Streaming equivalent of `prepare_encrypted_with_content`: computes the
+    /// ciphertext piece hashes in 32 KiB chunks using `O(1)` memory without
+    /// buffering the entire file in RAM. Returns the computed ciphertext piece
+    /// hashes so callers can cache them in SQLite.
+    pub fn prepare_encrypted_from_file(
+        &mut self,
+        key: &ShareKey,
+        path: &Path,
+        cached_cipher_hashes: Option<&[[u8; 20]]>,
+    ) -> Result<Vec<[u8; 20]>> {
+        use std::os::unix::fs::FileExt;
+
+        self.prepare_encrypted(key)?;
+        if self.encrypted_epart.is_none()
+            || self.entry_type != EntryType::RegularFile
+            || self.state != EntryState::Active
+            || self.size == 0
+        {
+            return Ok(Vec::new());
+        }
+        let content_key = key.encryption_key()?;
+        let cipher_hashes = if let Some(cached) =
+            cached_cipher_hashes.filter(|c| c.len() == self.piece_hashes.len())
+        {
+            cached.to_vec()
+        } else {
+            let file =
+                std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let mut transformer = crate::encrypted_folder::PieceTransformer::new(&content_key)?;
+            let mut hashes = Vec::with_capacity(self.piece_hashes.len());
+            let mut buf = vec![0_u8; PIECE_LENGTH as usize];
+            for (index, plain_hash) in self.piece_hashes.iter().enumerate() {
+                let offset = (index as u64) * PIECE_LENGTH;
+                let want = self.size.saturating_sub(offset).min(PIECE_LENGTH) as usize;
+                let mut filled = 0;
+                while filled < want {
+                    let n = file.read_at(&mut buf[filled..want], offset + filled as u64)?;
+                    if n == 0 {
+                        bail!("unexpected EOF while encrypting {}", path.display());
+                    }
+                    filled += n;
+                }
+                transformer.transform_piece(plain_hash, offset, &mut buf[..want])?;
+                hashes.push(Sha1::digest(&buf[..want]).into());
+            }
+            hashes
+        };
+        let torrent_info =
+            self.torrent_info_with_wire_hashes(&cipher_hashes, Some(&content_key))?;
+        let torrent_metadata = Value::dict([(b"info".to_vec(), torrent_info)]);
+        self.file_hash = Sha1::digest(encode(&torrent_metadata)).into();
+        self.encrypted_main = Some(self.build_encrypted_main()?);
+        self.cached_metadata_hash = None;
+        self.has_encrypted_wire = true;
+        Ok(cipher_hashes)
+    }
+
+    pub fn torrent_info_from_wire_hashes(
+        &self,
+        wire_piece_hashes: &[[u8; 20]],
+        content_key: Option<&[u8; 16]>,
+    ) -> Result<Value> {
+        self.torrent_info_with_wire_hashes(wire_piece_hashes, content_key)
     }
 
     pub fn restore_encrypted_main(&mut self, main: Value) -> Result<()> {
@@ -355,6 +438,8 @@ impl FileMetadata {
         self.encrypted_path = Some(path);
         self.encrypted_epart = Some(epart);
         self.encrypted_main = Some(main);
+        self.cached_metadata_hash = None;
+        self.has_encrypted_wire = true;
         Ok(())
     }
 
@@ -400,7 +485,7 @@ impl FileMetadata {
         // (any execute bit wins) before publishing it; the exact mode only
         // travels in the protected `epart`. Publishing the raw mode here made
         // peers reject the signature, which always covers the canonical form.
-        let wire_mode = if self.encrypted_epart.is_some() {
+        let wire_mode = if self.encrypted_epart.is_some() || self.has_encrypted_wire {
             i64::from(crate::encrypted_folder::normalize_mode(self.mode))
         } else {
             self.mode as i64
@@ -488,6 +573,11 @@ impl FileMetadata {
     }
 
     pub fn metadata_hash(&self) -> [u8; 20] {
+        if self.encrypted_main.is_none() {
+            if let Some(cached) = self.cached_metadata_hash {
+                return cached;
+            }
+        }
         Sha1::digest(encode(&self.main())).into()
     }
 
@@ -621,7 +711,12 @@ impl FileMetadata {
         fields.insert(b"piece length".to_vec(), Value::Int(PIECE_LENGTH as i64));
         fields.insert(b"pieces".to_vec(), Value::bytes(pieces));
         if !use_epieces {
-            fields.insert(b"rp".to_vec(), Value::bytes(self.random_prefix.clone()));
+            let rp = if self.random_prefix.len() == wire_piece_hashes.len() * 4 {
+                self.random_prefix.clone()
+            } else {
+                random_prefix(wire_piece_hashes.len())
+            };
+            fields.insert(b"rp".to_vec(), Value::bytes(rp));
         }
         Ok(Value::Dict(fields))
     }
@@ -882,13 +977,17 @@ pub fn write_frame_uncompressed(stream: &mut impl Write, payload: &[u8]) -> Resu
 
 pub fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
     let mut header = [0_u8; 4];
-    stream.read_exact(&mut header)?;
+    let first = stream.read(&mut header[..1])?;
+    if first == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof reading peer frame").into());
+    }
+    read_exact_truncated(stream, &mut header[1..], "peer frame length")?;
     let length = u32::from_be_bytes(header) as usize;
     if length > MAX_FRAME {
         bail!("peer frame exceeds limit: {length}");
     }
     let mut payload = vec![0_u8; length];
-    stream.read_exact(&mut payload)?;
+    read_exact_truncated(stream, &mut payload, "peer frame body")?;
     if payload.starts_with(&[0x78, 0x01])
         || payload.starts_with(&[0x78, 0x5e])
         || payload.starts_with(&[0x78, 0x9c])
@@ -1215,7 +1314,11 @@ pub fn parse_file_with_key(
             let protected = crate::encrypted_folder::decrypt_epart(&key.encryption_key()?, epart)
                 .context("decrypt file epart")?;
             let protected = crate::bencode::decode(&protected).context("parse file epart")?;
-            protected_mtime = Some(protected.get(b"mtime")?.as_int()?);
+            protected_mtime = protected
+                .as_dict()?
+                .get(&b"mtime"[..])
+                .map(|value| value.as_int())
+                .transpose()?;
             protected_mode = Some(protected.get(b"perm")?.as_int()?);
             protected_type = Some(protected.get(b"type")?.as_int()?);
             protected_write_times = match protected.as_dict()?.get(&b"write_times"[..]) {
@@ -1301,6 +1404,8 @@ pub fn parse_file_with_key(
         encrypted_path: encrypted_folder.then_some(encrypted_path),
         encrypted_epart,
         encrypted_main: encrypted_folder.then(|| main.clone()),
+        cached_metadata_hash: None,
+        has_encrypted_wire: encrypted_folder,
     };
 
     // A signature only covers the exact `main` dictionary published next to
@@ -1531,42 +1636,90 @@ pub fn tree_hash(nodes: &Value) -> [u8; 20] {
 #[derive(Debug)]
 pub struct FileTree {
     pub root_hash: [u8; 20],
-    root: Value,
-    nodes: BTreeMap<String, Value>,
+    root_children: Vec<(String, [u8; 20])>,
+    node_hashes: HashMap<String, [u8; 20]>,
+    dir_children: HashMap<String, Vec<(String, [u8; 20])>>,
 }
 
 impl FileTree {
     pub fn root_node(&self) -> Value {
-        self.root.clone()
+        let mut children = BTreeMap::new();
+        for (name, hash) in &self.root_children {
+            children.insert(name.as_bytes().to_vec(), Value::bytes(*hash));
+        }
+        Value::dict([
+            (b"children".to_vec(), Value::Dict(children)),
+            (b"file".to_vec(), Value::bytes([0_u8; 20])),
+            (b"offset".to_vec(), Value::Int(0)),
+        ])
     }
 
     pub fn node(&self, path: &str) -> Option<Value> {
-        if path.is_empty() || path == "/" {
-            return Some(self.root.clone());
+        let clean = path.trim_matches('/');
+        if clean.is_empty() {
+            return Some(self.root_node());
         }
-        self.nodes.get(path.trim_matches('/')).cloned()
+        let value = *self.node_hashes.get(clean)?;
+        let mut children = BTreeMap::new();
+        if let Some(entries) = self.dir_children.get(clean) {
+            for (name, hash) in entries {
+                children.insert(name.as_bytes().to_vec(), Value::bytes(*hash));
+            }
+        }
+        Some(Value::dict([
+            (b"children".to_vec(), Value::Dict(children)),
+            (b"file".to_vec(), Value::bytes(value)),
+            (b"offset".to_vec(), Value::Int(0)),
+        ]))
     }
 }
 
 pub fn build_file_tree(entries: &[FileMetadata]) -> Result<FileTree> {
+    build_file_tree_with_mode(entries.iter(), true)
+}
+
+/// Single-pass `O(N)` Merkle tree builder that avoids cloning `FileMetadata`
+/// or materializing bencode `Value` dictionaries for millions of leaf files.
+pub fn build_file_tree_with_mode<'a, I>(entries: I, encrypted: bool) -> Result<FileTree>
+where
+    I: IntoIterator<Item = &'a FileMetadata>,
+{
     #[derive(Default)]
     struct TreeNode {
-        metadata: Option<FileMetadata>,
+        metadata_hash: Option<[u8; 20]>,
+        is_dir: bool,
+        active_file: bool,
+        effective_meta: Option<([u8; 20], bool)>,
+        computed_hash: [u8; 20],
         children: BTreeMap<String, TreeNode>,
     }
 
-    fn insert(root: &mut TreeNode, metadata: &FileMetadata) -> Result<()> {
+    fn insert(root: &mut TreeNode, metadata: &FileMetadata, encrypted: bool) -> Result<()> {
+        let path_parts: &[String] = if encrypted {
+            metadata
+                .encrypted_path
+                .as_deref()
+                .unwrap_or(&metadata.relative_path)
+        } else {
+            &metadata.relative_path
+        };
+        let meta_hash: [u8; 20] = if encrypted {
+            metadata.metadata_hash()
+        } else {
+            Sha1::digest(encode(&metadata.plain_main())).into()
+        };
         let mut current = root;
-        for (index, component) in metadata.relative_path.iter().enumerate() {
+        for (index, component) in path_parts.iter().enumerate() {
             current = current.children.entry(component.clone()).or_default();
-            if index + 1 == metadata.relative_path.len() {
-                if current.metadata.is_some() {
+            if index + 1 == path_parts.len() {
+                if current.metadata_hash.is_some() {
                     bail!("duplicate tree path {}", metadata.wire_path_string());
                 }
-                current.metadata = Some(metadata.clone());
-            } else if current.metadata.as_ref().is_some_and(|entry| {
-                entry.entry_type != EntryType::Directory && entry.state == EntryState::Active
-            }) {
+                current.metadata_hash = Some(meta_hash);
+                current.is_dir = metadata.entry_type == EntryType::Directory;
+                current.active_file = metadata.entry_type != EntryType::Directory
+                    && metadata.state == EntryState::Active;
+            } else if current.active_file {
                 bail!(
                     "active file is used as a directory: {}",
                     metadata.wire_path_string()
@@ -1576,86 +1729,93 @@ pub fn build_file_tree(entries: &[FileMetadata]) -> Result<FileTree> {
         Ok(())
     }
 
-    fn metadata_for_node(node: &TreeNode) -> Option<&FileMetadata> {
-        node.metadata.as_ref().or_else(|| {
-            node.children
-                .values()
-                .find_map(|child| child.metadata.as_ref())
-        })
-    }
-
-    fn node_value(node: &TreeNode) -> Result<[u8; 20]> {
-        let metadata = metadata_for_node(node).context("tree node has no metadata")?;
-        let metadata_hash = metadata.metadata_hash();
-        if metadata.entry_type == EntryType::Directory && !node.children.is_empty() {
-            let mut child_values = Vec::with_capacity(node.children.len() * 20);
-            for child in node.children.values() {
-                child_values.extend_from_slice(&node_value(child)?);
+    fn compute_hashes(node: &mut TreeNode) -> Result<[u8; 20]> {
+        let mut child_values = if !node.children.is_empty() {
+            Vec::with_capacity(node.children.len() * 20)
+        } else {
+            Vec::new()
+        };
+        let mut fallback_meta: Option<([u8; 20], bool)> = None;
+        for child in node.children.values_mut() {
+            let child_hash = compute_hashes(child)?;
+            child_values.extend_from_slice(&child_hash);
+            if fallback_meta.is_none() {
+                fallback_meta = child.effective_meta;
             }
-            let child_hash: [u8; 20] = Sha1::digest(child_values).into();
-            let mut combined = Vec::with_capacity(40);
-            combined.extend_from_slice(&metadata_hash);
-            combined.extend_from_slice(&child_hash);
-            return Ok(Sha1::digest(combined).into());
         }
-        Ok(metadata_hash)
-    }
 
-    fn node_wire(node: &TreeNode, value: [u8; 20]) -> Result<Value> {
-        let mut children = BTreeMap::new();
-        for (name, child) in &node.children {
-            children.insert(name.as_bytes().to_vec(), Value::bytes(node_value(child)?));
-        }
-        Ok(Value::dict([
-            (b"children".to_vec(), Value::Dict(children)),
-            (b"file".to_vec(), Value::bytes(value)),
-            (b"offset".to_vec(), Value::Int(0)),
-        ]))
+        let (meta_hash, is_dir) = match node.metadata_hash {
+            Some(mh) => (mh, node.is_dir),
+            None => fallback_meta.context("tree node has no metadata")?,
+        };
+        node.effective_meta = Some((meta_hash, is_dir));
+
+        let value = if is_dir && !node.children.is_empty() {
+            let child_hash: [u8; 20] = Sha1::digest(&child_values).into();
+            let mut combined = [0_u8; 40];
+            combined[..20].copy_from_slice(&meta_hash);
+            combined[20..].copy_from_slice(&child_hash);
+            Sha1::digest(combined).into()
+        } else {
+            meta_hash
+        };
+        node.computed_hash = value;
+        Ok(value)
     }
 
     let mut root = TreeNode::default();
+    let mut entry_count = 0usize;
     for metadata in entries {
-        insert(&mut root, metadata)?;
+        insert(&mut root, metadata, encrypted)?;
+        entry_count += 1;
     }
-    let mut root_children = BTreeMap::new();
-    let mut root_bytes = Vec::new();
-    for (name, child) in &root.children {
-        let value = node_value(child)?;
-        root_children.insert(name.as_bytes().to_vec(), Value::bytes(value));
+
+    let mut root_children = Vec::with_capacity(root.children.len());
+    let mut root_bytes = Vec::with_capacity(root.children.len() * 20);
+    for (name, child) in root.children.iter_mut() {
+        let value = compute_hashes(child)?;
+        root_children.push((name.clone(), value));
         root_bytes.extend_from_slice(&value);
     }
-    let root_node = Value::dict([
-        (b"children".to_vec(), Value::Dict(root_children)),
-        (b"file".to_vec(), Value::bytes([0_u8; 20])),
-        (b"offset".to_vec(), Value::Int(0)),
-    ]);
 
-    let mut nodes = BTreeMap::new();
-    fn collect_nodes(
+    let mut node_hashes = HashMap::with_capacity(entry_count);
+    let mut dir_children: HashMap<String, Vec<(String, [u8; 20])>> = HashMap::new();
+
+    fn collect_compact(
         node: &TreeNode,
         prefix: &str,
-        output: &mut BTreeMap<String, Value>,
-    ) -> Result<()> {
-        let wire = node_wire(node, node_value(node)?)?;
-        output.insert(prefix.trim_matches('/').to_owned(), wire);
-        for (name, child) in &node.children {
-            let path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            collect_nodes(child, &path, output)?;
+        node_hashes: &mut HashMap<String, [u8; 20]>,
+        dir_children: &mut HashMap<String, Vec<(String, [u8; 20])>>,
+    ) {
+        let clean = prefix.trim_matches('/').to_owned();
+        node_hashes.insert(clean.clone(), node.computed_hash);
+        if !node.children.is_empty() {
+            let children_vec: Vec<(String, [u8; 20])> = node
+                .children
+                .iter()
+                .map(|(name, child)| (name.clone(), child.computed_hash))
+                .collect();
+            dir_children.insert(clean, children_vec);
+            for (name, child) in &node.children {
+                let child_path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                collect_compact(child, &child_path, node_hashes, dir_children);
+            }
         }
-        Ok(())
     }
+
     for (name, child) in &root.children {
-        collect_nodes(child, name, &mut nodes)?;
+        collect_compact(child, name, &mut node_hashes, &mut dir_children);
     }
 
     Ok(FileTree {
         root_hash: Sha1::digest(root_bytes).into(),
-        root: root_node,
-        nodes,
+        root_children,
+        node_hashes,
+        dir_children,
     })
 }
 
@@ -1888,6 +2048,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         }
     }
 
@@ -1974,6 +2136,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         };
         metadata.file_hash = Sha1::digest(metadata.piece_hashes[0]).into();
         let share = [8; 20];
@@ -2005,6 +2169,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         };
         let torrent = parse_torrent_info(&metadata.torrent_info()).unwrap();
         let mut expected_input = Vec::new();
@@ -2069,6 +2235,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: Some(Vec::new()),
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: true,
         };
         let info = metadata
             .torrent_info_with_wire_hashes(&wire_hashes, Some(&key.encryption_key().unwrap()))
@@ -2111,6 +2279,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         };
         let file = metadata.signed_file(&signing_key, 1).unwrap();
         let parsed = parse_file(&file, &public_key).unwrap();
@@ -2153,6 +2323,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         };
         metadata
             .prepare_encrypted_with_content(&read_write, b"hello sample metadata")
@@ -2312,6 +2484,8 @@ mod tests {
             encrypted_path: None,
             encrypted_epart: None,
             encrypted_main: None,
+            cached_metadata_hash: None,
+            has_encrypted_wire: false,
         };
         metadata
             .prepare_encrypted_with_content(&read_write, plaintext)

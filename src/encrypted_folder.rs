@@ -359,34 +359,124 @@ pub fn piece_nonce(
     nonce
 }
 
+/// Reusable AES-128-ECB keystream generator for transforming many 32 KiB
+/// pieces under the same `content_key` without allocating a fresh OpenSSL
+/// `EVP_CIPHER_CTX` per piece.
+pub struct PieceTransformer {
+    content_key: [u8; ENCRYPTION_KEY_LEN],
+    crypter: Crypter,
+}
+
+impl PieceTransformer {
+    pub fn new(content_key: &[u8; ENCRYPTION_KEY_LEN]) -> Result<Self> {
+        let mut crypter = Crypter::new(Cipher::aes_128_ecb(), Mode::Encrypt, content_key, None)
+            .context("create AES-128-ECB piece transformer")?;
+        crypter.pad(false);
+        Ok(Self {
+            content_key: *content_key,
+            crypter,
+        })
+    }
+
+    pub fn transform_piece(
+        &mut self,
+        plaintext_piece_sha1: &[u8; 20],
+        piece_offset: u64,
+        piece: &mut [u8],
+    ) -> Result<()> {
+        self.transform_slice(plaintext_piece_sha1, piece_offset, 0, piece)
+    }
+
+    pub fn transform_slice(
+        &mut self,
+        plaintext_piece_sha1: &[u8; 20],
+        piece_offset: u64,
+        begin_in_piece: usize,
+        slice: &mut [u8],
+    ) -> Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        const BATCH_BLOCKS: usize = 256; // 4 KiB per OpenSSL update call
+        const BATCH_BYTES: usize = BATCH_BLOCKS * 16;
+
+        let base_nonce = piece_nonce(&self.content_key, plaintext_piece_sha1, piece_offset);
+        let first_block = begin_in_piece / 16;
+        let lead_skip = begin_in_piece % 16;
+        let total_blocks = (lead_skip + slice.len()).div_ceil(16);
+
+        let mut counters = [0_u8; BATCH_BYTES];
+        let mut keystream = [0_u8; BATCH_BYTES + 16];
+        let mut slice_pos = 0_usize;
+        let mut block_idx = 0_usize;
+
+        while block_idx < total_blocks {
+            let batch_blocks = (total_blocks - block_idx).min(BATCH_BLOCKS);
+            let batch_bytes = batch_blocks * 16;
+            for b in 0..batch_blocks {
+                let absolute_offset = piece_offset + ((first_block + block_idx + b) as u64) * 16;
+                let counter_bytes = absolute_offset.to_le_bytes();
+                let dst = &mut counters[b * 16..(b + 1) * 16];
+                dst.copy_from_slice(&base_nonce);
+                for i in 0..8 {
+                    dst[i] ^= counter_bytes[i];
+                }
+            }
+            let written = self
+                .crypter
+                .update(&counters[..batch_bytes], &mut keystream)
+                .context("encrypt AES keystream batch")?;
+            if written != batch_bytes {
+                bail!(
+                    "AES keystream batch produced {} bytes, expected {}",
+                    written,
+                    batch_bytes
+                );
+            }
+            let ks_start = if block_idx == 0 { lead_skip } else { 0 };
+            let ks_avail = batch_bytes - ks_start;
+            let to_xor = (slice.len() - slice_pos).min(ks_avail);
+            let target = &mut slice[slice_pos..slice_pos + to_xor];
+            let ks = &keystream[ks_start..ks_start + to_xor];
+            for (t, k) in target.iter_mut().zip(ks.iter()) {
+                *t ^= *k;
+            }
+            slice_pos += to_xor;
+            block_idx += batch_blocks;
+        }
+        Ok(())
+    }
+}
+
 pub fn transform_piece(
     content_key: &[u8; ENCRYPTION_KEY_LEN],
     plaintext_piece_sha1: &[u8; 20],
     piece_offset: u64,
     piece: &mut [u8],
 ) -> Result<()> {
-    let base_nonce = piece_nonce(content_key, plaintext_piece_sha1, piece_offset);
-    let cipher = Cipher::aes_128_ecb();
-    for (block_index, block) in piece.chunks_mut(16).enumerate() {
-        let absolute_offset = piece_offset + (block_index as u64) * 16;
-        let mut counter = base_nonce;
-        let counter_bytes = absolute_offset.to_le_bytes();
-        for index in 0..8 {
-            counter[index] ^= counter_bytes[index];
-        }
-        let mut crypter = Crypter::new(cipher, Mode::Encrypt, content_key, None)?;
-        crypter.pad(false);
-        let mut keystream = [0_u8; 32];
-        let count = crypter.update(&counter, &mut keystream)?;
-        let final_count = crypter.finalize(&mut keystream[count..])?;
-        if count + final_count < 16 {
-            bail!("AES keystream block produced an invalid length");
-        }
-        for (target, keystream_byte) in block.iter_mut().zip(keystream) {
-            *target ^= keystream_byte;
-        }
+    transform_piece_slice(content_key, plaintext_piece_sha1, piece_offset, 0, piece)
+}
+
+/// Transform a sub-slice starting at `begin_in_piece` bytes into the piece
+/// anchored at `piece_offset`. Instantiates a single AES-128-ECB `Crypter` and
+/// batches counter blocks into a 4 KiB stack buffer instead of allocating a new
+/// OpenSSL context per 16-byte block.
+pub fn transform_piece_slice(
+    content_key: &[u8; ENCRYPTION_KEY_LEN],
+    plaintext_piece_sha1: &[u8; 20],
+    piece_offset: u64,
+    begin_in_piece: usize,
+    slice: &mut [u8],
+) -> Result<()> {
+    if slice.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    PieceTransformer::new(content_key)?.transform_slice(
+        plaintext_piece_sha1,
+        piece_offset,
+        begin_in_piece,
+        slice,
+    )
 }
 
 pub fn encrypt_content(

@@ -14,8 +14,22 @@ use rustsync::scan::{manifest_path, scan_root_with_selection};
 use rustsync::secret::ShareKey;
 use rustsync::selective::SyncSelection;
 use rustsync::server::{ServerOptions, WebServer};
-use rustsync::sync_session::SyncNode;
+use rustsync::snapshot_fs::SnapshotFsBackendChoice;
+use rustsync::snapshot_manifest::DEFAULT_SNAPSHOT_PIECE_SIZE;
+use rustsync::snapshot_node::{
+    PublisherConfig, SnapshotPublisher, SnapshotSubscriber, SubscriberConfig,
+};
+use rustsync::snapshot_policy::{
+    parse_duration_secs, SnapshotPickPolicy, SnapshotScheduleConfig, DEFAULT_EXP_FACTOR,
+    DEFAULT_GC_GRACE_SECS, DEFAULT_MIN_RETAIN,
+};
+use rustsync::sync_session::{InitialConflictPolicy, SyncNode};
 use rustsync::tracker::{TrackerClient, TrackerRequest, TrackerServer};
+use rustsync::versioning::{
+    VersioningConfig, VersioningMode, DEFAULT_ARCHIVE_DIR, DEFAULT_CLEANUP_INTERVAL_SECS,
+    DEFAULT_MAX_AGE_SECS,
+};
+use rustsync::watcher::{WatchMode, DEFAULT_RESCAN_INTERVAL_SECS};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -54,6 +68,9 @@ enum Command {
         include: Option<String>,
         #[arg(long)]
         exclude: Option<String>,
+        /// Path to a Syncthing `.stignore` or `.sync/IgnoreList` rule file.
+        #[arg(long)]
+        ignore_file: Option<PathBuf>,
     },
     /// Verify a manifest and atomically copy its entries from source to target.
     Apply {
@@ -124,9 +141,51 @@ enum Command {
         include: Option<String>,
         #[arg(long)]
         exclude: Option<String>,
+        /// Path to a Syncthing `.stignore` or `.sync/IgnoreList` rule file.
+        #[arg(long)]
+        ignore_file: Option<PathBuf>,
+        /// Ignore POSIX permission bits (skip chmod and mode-only diffs).
+        #[arg(long)]
+        ignore_perms: bool,
+        /// Keep peer connections alive with TUNNEL_PACKET_PING heartbeats instead
+        /// of disconnecting after settle/idle windows.
+        #[arg(long)]
+        keep_alive: bool,
+        /// Historical file versioning policy: `staggered` or `none`.
+        #[arg(long, default_value = "staggered")]
+        versioning: String,
+        /// Archive directory for Staggered versioning (relative to root or absolute).
+        #[arg(long, default_value = DEFAULT_ARCHIVE_DIR)]
+        versioning_dir: PathBuf,
+        /// Maximum retention age in seconds for Staggered archive (default: 365 days; 0 = unlimited).
+        #[arg(long, default_value_t = DEFAULT_MAX_AGE_SECS)]
+        versioning_max_age: u64,
+        /// Interval in seconds between Staggered archive cleanup sweeps.
+        #[arg(long, default_value_t = DEFAULT_CLEANUP_INTERVAL_SECS)]
+        versioning_cleanup_interval: u64,
+        /// Conflict resolution policy when both peers already have differing files
+        /// with no shared baseline: `conflict` (default) or `newer`.
+        #[arg(long, default_value = "conflict")]
+        initial_conflict_policy: String,
+        /// Filesystem change watch backend: `auto`, `bcachefs`, `fanotify`, or `inotify`.
+        #[arg(long, default_value = "auto")]
+        watch_mode: String,
+        /// Periodic full safety rescan interval in seconds (default: 3600; 0 = disabled).
+        #[arg(long, default_value_t = DEFAULT_RESCAN_INTERVAL_SECS)]
+        rescan_interval: u64,
+        /// Opt-in: automatically maintain a read-only bcachefs anchor snapshot
+        /// at `.sync/anchor-snap` for ESTALE snapshot-diff recovery.
+        #[arg(long)]
+        bcachefs_anchor_snapshot: bool,
         /// HTTP tracker URLs used for peer discovery.
         #[arg(long)]
         tracker: Vec<String>,
+        /// Optional embedded WebUI listen address (e.g. 127.0.0.1:8888; disabled when omitted).
+        #[arg(long)]
+        web_listen: Option<String>,
+        /// Optional Bearer/Cookie authentication token for the embedded WebUI (also reads RUSTSYNC_WEB_TOKEN).
+        #[arg(long)]
+        web_token: Option<String>,
     },
     /// Continuously connect to an upstream peer and resynchronize.
     ConnectUpstream {
@@ -142,9 +201,51 @@ enum Command {
         include: Option<String>,
         #[arg(long)]
         exclude: Option<String>,
+        /// Path to a Syncthing `.stignore` or `.sync/IgnoreList` rule file.
+        #[arg(long)]
+        ignore_file: Option<PathBuf>,
+        /// Ignore POSIX permission bits (skip chmod and mode-only diffs).
+        #[arg(long)]
+        ignore_perms: bool,
+        /// Keep peer connections alive with TUNNEL_PACKET_PING heartbeats instead
+        /// of disconnecting after settle/idle windows.
+        #[arg(long)]
+        keep_alive: bool,
+        /// Historical file versioning policy: `staggered` or `none`.
+        #[arg(long, default_value = "staggered")]
+        versioning: String,
+        /// Archive directory for Staggered versioning (relative to root or absolute).
+        #[arg(long, default_value = DEFAULT_ARCHIVE_DIR)]
+        versioning_dir: PathBuf,
+        /// Maximum retention age in seconds for Staggered archive (default: 365 days; 0 = unlimited).
+        #[arg(long, default_value_t = DEFAULT_MAX_AGE_SECS)]
+        versioning_max_age: u64,
+        /// Interval in seconds between Staggered archive cleanup sweeps.
+        #[arg(long, default_value_t = DEFAULT_CLEANUP_INTERVAL_SECS)]
+        versioning_cleanup_interval: u64,
+        /// Conflict resolution policy when both peers already have differing files
+        /// with no shared baseline: `conflict` (default) or `newer`.
+        #[arg(long, default_value = "conflict")]
+        initial_conflict_policy: String,
+        /// Filesystem change watch backend: `auto`, `bcachefs`, `fanotify`, or `inotify`.
+        #[arg(long, default_value = "auto")]
+        watch_mode: String,
+        /// Periodic full safety rescan interval in seconds (default: 3600; 0 = disabled).
+        #[arg(long, default_value_t = DEFAULT_RESCAN_INTERVAL_SECS)]
+        rescan_interval: u64,
+        /// Opt-in: automatically maintain a read-only bcachefs anchor snapshot
+        /// at `.sync/anchor-snap` for ESTALE snapshot-diff recovery.
+        #[arg(long)]
+        bcachefs_anchor_snapshot: bool,
         /// HTTP tracker URLs used for peer discovery.
         #[arg(long)]
         tracker: Vec<String>,
+        /// Optional embedded WebUI listen address (e.g. 127.0.0.1:8888; disabled when omitted).
+        #[arg(long)]
+        web_listen: Option<String>,
+        /// Optional Bearer/Cookie authentication token for the embedded WebUI (also reads RUSTSYNC_WEB_TOKEN).
+        #[arg(long)]
+        web_token: Option<String>,
     },
     /// Encrypt a directory into a self-contained authenticated vault.
     EncryptTree {
@@ -175,6 +276,93 @@ enum Command {
     TrackerServe {
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: String,
+    },
+    /// Publish periodic atomic CoW filesystem snapshots with memoryless Poisson triggering
+    /// and heavy-tailed logarithmic TTL retention (`rustsync-snapshot/1` over TLS-PSK).
+    PublishSnapshots {
+        /// Source subvolume / ZFS dataset root directory to snapshot.
+        root: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:22090")]
+        listen: String,
+        /// Share key (also reads `RUSTSYNC_KEY`).
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, default_value = "rustsync-publisher")]
+        device_name: String,
+        #[arg(long)]
+        peer_id: Option<String>,
+        /// Mean inter-snapshot interval Δ > 0 (supports seconds or suffixes like 60s, 1m).
+        #[arg(long, default_value = "60")]
+        snapshot_interval: String,
+        /// Exponential retention base b > 1.0 (default: e ≈ 2.718281828459045).
+        #[arg(long, default_value_t = DEFAULT_EXP_FACTOR)]
+        exp_factor: f64,
+        /// Optional maximum TTL upper bound (0 = unlimited; supports suffixes like 365d).
+        #[arg(long, default_value = "0")]
+        snapshot_max_ttl: String,
+        /// Directory storing read-only snapshots and SQLite WAL state (default: sibling hidden dir).
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
+        /// CoW snapshot filesystem backend: `auto`, `bcachefs`, `btrfs`, or `zfs`.
+        #[arg(long, default_value = "auto")]
+        snapshot_fs_backend: String,
+        /// Minimum number of newest snapshots always retained regardless of TTL.
+        #[arg(long, default_value_t = DEFAULT_MIN_RETAIN)]
+        snapshot_min_retain: usize,
+        /// Grace window in seconds protecting snapshots with active subscriber leases.
+        #[arg(long, default_value_t = DEFAULT_GC_GRACE_SECS)]
+        snapshot_gc_grace: u64,
+        /// Piece size in bytes (4 KiB multiple, default 262144 = 256 KiB).
+        #[arg(long, default_value_t = DEFAULT_SNAPSHOT_PIECE_SIZE)]
+        snapshot_piece_size: u32,
+        /// Whether to publish an initial snapshot immediately on startup.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        publish_immediately: bool,
+        #[arg(long)]
+        include: Option<String>,
+        #[arg(long)]
+        exclude: Option<String>,
+        #[arg(long)]
+        ignore_file: Option<PathBuf>,
+        #[arg(long)]
+        ignore_perms: bool,
+        /// Optional embedded WebUI listen address (disabled when omitted).
+        #[arg(long)]
+        web_listen: Option<String>,
+        /// Optional WebUI Auth Key (also reads `RUSTSYNC_WEB_TOKEN`).
+        #[arg(long)]
+        web_token: Option<String>,
+    },
+    /// Subscribe to a `publish-snapshots` peer and materialize CoW delta read-only snapshots.
+    SubscribeSnapshots {
+        /// Local target directory on a CoW snapshot filesystem (`bcachefs`, `btrfs`, or `zfs`).
+        target: PathBuf,
+        /// Publisher `IP:PORT` address.
+        address: String,
+        /// Share key (also reads `RUSTSYNC_KEY`).
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, default_value = "rustsync-subscriber")]
+        device_name: String,
+        #[arg(long)]
+        peer_id: Option<String>,
+        /// Snapshot pick policy: `newer-longest-ttl` (default), `longest-ttl-all`, or `newest-first`.
+        #[arg(long, default_value = "newer-longest-ttl")]
+        snapshot_pick_policy: String,
+        /// CoW snapshot filesystem backend: `auto`, `bcachefs`, `btrfs`, or `zfs`.
+        #[arg(long, default_value = "auto")]
+        snapshot_fs_backend: String,
+        /// Minimum number of newest local RO snapshots protected from GC (default 1).
+        #[arg(long, default_value_t = DEFAULT_MIN_RETAIN)]
+        snapshot_min_retain: usize,
+        #[arg(long)]
+        ignore_perms: bool,
+        /// Optional embedded WebUI listen address (disabled when omitted).
+        #[arg(long)]
+        web_listen: Option<String>,
+        /// Optional WebUI Auth Key (also reads `RUSTSYNC_WEB_TOKEN`).
+        #[arg(long)]
+        web_token: Option<String>,
     },
 }
 
@@ -210,8 +398,12 @@ fn main() -> Result<()> {
             output,
             include,
             exclude,
+            ignore_file,
         } => {
-            let selection = SyncSelection::from_csv(include.as_deref(), exclude.as_deref())?;
+            let mut selection = SyncSelection::from_csv(include.as_deref(), exclude.as_deref())?;
+            if let Some(ignore_path) = ignore_file {
+                selection = selection.with_ignore_file(&ignore_path)?;
+            }
             let manifest = scan_root_with_selection(&root, &selection)?;
             let destination = output.unwrap_or_else(|| manifest_path(&root));
             let json = serde_json::to_vec_pretty(&manifest)?;
@@ -319,20 +511,58 @@ fn main() -> Result<()> {
             no_discovery,
             include,
             exclude,
+            ignore_file,
+            ignore_perms,
+            keep_alive,
+            versioning,
+            versioning_dir,
+            versioning_max_age,
+            versioning_cleanup_interval,
+            initial_conflict_policy,
+            watch_mode,
+            rescan_interval,
+            bcachefs_anchor_snapshot,
             tracker,
+            web_listen,
+            web_token,
         } => {
             let peer_id = peer_id
                 .map(|value| parse_fixed_20(&value, "peer ID"))
                 .transpose()?
                 .unwrap_or_else(rustsync::sync_session::random_peer_id);
+            let mut selection = SyncSelection::from_csv(include.as_deref(), exclude.as_deref())?;
+            if let Some(ignore_path) = ignore_file.as_ref() {
+                selection = selection.with_ignore_file(ignore_path)?;
+            }
+            let versioning_cfg = VersioningConfig {
+                mode: VersioningMode::parse(&versioning)?,
+                archive_dir: versioning_dir,
+                max_age_secs: versioning_max_age,
+                cleanup_interval_secs: versioning_cleanup_interval,
+            };
+            let conflict_policy = InitialConflictPolicy::parse(&initial_conflict_policy)?;
+            let watch_mode = WatchMode::parse(&watch_mode)?;
             let sync =
                 SyncNode::new_with_peer_id(root, ShareKey::parse(&key)?, device_name, peer_id)?;
-            sync.with_selection(SyncSelection::from_csv(
-                include.as_deref(),
-                exclude.as_deref(),
-            )?)
-            .with_trackers(tracker)
-            .serve_with_discovery(&listen, !no_discovery)?;
+            sync.with_selection(selection)
+                .with_ignore_file_path(ignore_file)
+                .with_versioning(versioning_cfg)
+                .with_ignore_perms(ignore_perms)
+                .with_keep_alive(keep_alive)
+                .with_initial_conflict_policy(conflict_policy)
+                .with_watch_mode(watch_mode)
+                .with_rescan_interval_secs(rescan_interval)
+                .with_anchor_snapshot(bcachefs_anchor_snapshot)
+                .with_trackers(tracker)
+                .with_web_listen(
+                    web_listen,
+                    web_token
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| std::env::var("RUSTSYNC_WEB_TOKEN").ok())
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty()),
+                )
+                .serve_with_discovery(&listen, !no_discovery)?;
         }
         Command::ConnectUpstream {
             root,
@@ -342,20 +572,58 @@ fn main() -> Result<()> {
             peer_id,
             include,
             exclude,
+            ignore_file,
+            ignore_perms,
+            keep_alive,
+            versioning,
+            versioning_dir,
+            versioning_max_age,
+            versioning_cleanup_interval,
+            initial_conflict_policy,
+            watch_mode,
+            rescan_interval,
+            bcachefs_anchor_snapshot,
             tracker,
+            web_listen,
+            web_token,
         } => {
             let peer_id = peer_id
                 .map(|value| parse_fixed_20(&value, "peer ID"))
                 .transpose()?
                 .unwrap_or_else(rustsync::sync_session::random_peer_id);
+            let mut selection = SyncSelection::from_csv(include.as_deref(), exclude.as_deref())?;
+            if let Some(ignore_path) = ignore_file.as_ref() {
+                selection = selection.with_ignore_file(ignore_path)?;
+            }
+            let versioning_cfg = VersioningConfig {
+                mode: VersioningMode::parse(&versioning)?,
+                archive_dir: versioning_dir,
+                max_age_secs: versioning_max_age,
+                cleanup_interval_secs: versioning_cleanup_interval,
+            };
+            let conflict_policy = InitialConflictPolicy::parse(&initial_conflict_policy)?;
+            let watch_mode = WatchMode::parse(&watch_mode)?;
             let sync =
                 SyncNode::new_with_peer_id(root, ShareKey::parse(&key)?, device_name, peer_id)?;
-            sync.with_selection(SyncSelection::from_csv(
-                include.as_deref(),
-                exclude.as_deref(),
-            )?)
-            .with_trackers(tracker)
-            .connect(&address)?;
+            sync.with_selection(selection)
+                .with_ignore_file_path(ignore_file)
+                .with_versioning(versioning_cfg)
+                .with_ignore_perms(ignore_perms)
+                .with_keep_alive(keep_alive)
+                .with_initial_conflict_policy(conflict_policy)
+                .with_watch_mode(watch_mode)
+                .with_rescan_interval_secs(rescan_interval)
+                .with_anchor_snapshot(bcachefs_anchor_snapshot)
+                .with_trackers(tracker)
+                .with_web_listen(
+                    web_listen,
+                    web_token
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| std::env::var("RUSTSYNC_WEB_TOKEN").ok())
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty()),
+                )
+                .connect(&address)?;
         }
         Command::EncryptTree {
             source,
@@ -412,6 +680,118 @@ fn main() -> Result<()> {
             eprintln!("tracker listening on {}", server.local_addr()?);
             server.serve_forever()?;
         }
+        Command::PublishSnapshots {
+            root,
+            listen,
+            key,
+            device_name,
+            peer_id,
+            snapshot_interval,
+            exp_factor,
+            snapshot_max_ttl,
+            snapshot_dir,
+            snapshot_fs_backend,
+            snapshot_min_retain,
+            snapshot_gc_grace,
+            snapshot_piece_size,
+            publish_immediately,
+            include,
+            exclude,
+            ignore_file,
+            ignore_perms,
+            web_listen,
+            web_token,
+        } => {
+            let raw_key = key
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::env::var("RUSTSYNC_KEY").ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .context("missing share key: provide --key or RUSTSYNC_KEY")?;
+            let peer_id = peer_id
+                .map(|value| parse_fixed_20(&value, "peer ID"))
+                .transpose()?
+                .unwrap_or_else(rustsync::sync_session::random_peer_id);
+            let interval_secs = parse_duration_secs(&snapshot_interval)?;
+            let max_ttl_raw = parse_duration_secs(&snapshot_max_ttl)?;
+            let max_ttl_secs = (max_ttl_raw > 0.0).then_some(max_ttl_raw);
+            let mut selection = SyncSelection::from_csv(include.as_deref(), exclude.as_deref())?;
+            if let Some(ignore_path) = ignore_file.as_ref() {
+                selection = selection.with_ignore_file(ignore_path)?;
+            }
+            let cfg = PublisherConfig {
+                root,
+                snapshot_dir,
+                listen,
+                key: ShareKey::parse(&raw_key)?,
+                device_name,
+                peer_id,
+                schedule: SnapshotScheduleConfig {
+                    interval_secs,
+                    exp_factor,
+                    max_ttl_secs,
+                    min_retain: snapshot_min_retain,
+                    gc_grace_secs: snapshot_gc_grace,
+                    publish_immediately,
+                },
+                fs_backend_choice: SnapshotFsBackendChoice::parse(&snapshot_fs_backend)?,
+                piece_size: snapshot_piece_size,
+                selection,
+                ignore_file_path: ignore_file,
+                ignore_perms,
+                web_listen,
+                web_token: web_token
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| std::env::var("RUSTSYNC_WEB_TOKEN").ok())
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+            };
+            let publisher = SnapshotPublisher::start(cfg)?;
+            publisher.serve_forever()?;
+        }
+        Command::SubscribeSnapshots {
+            target,
+            address,
+            key,
+            device_name,
+            peer_id,
+            snapshot_pick_policy,
+            snapshot_fs_backend,
+            snapshot_min_retain,
+            ignore_perms,
+            web_listen,
+            web_token,
+        } => {
+            let raw_key = key
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::env::var("RUSTSYNC_KEY").ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .context("missing share key: provide --key or RUSTSYNC_KEY")?;
+            let peer_id = peer_id
+                .map(|value| parse_fixed_20(&value, "peer ID"))
+                .transpose()?
+                .unwrap_or_else(rustsync::sync_session::random_peer_id);
+            let cfg = SubscriberConfig {
+                target,
+                address,
+                key: ShareKey::parse(&raw_key)?,
+                device_name,
+                peer_id,
+                pick_policy: SnapshotPickPolicy::parse(&snapshot_pick_policy)?,
+                fs_backend_choice: SnapshotFsBackendChoice::parse(&snapshot_fs_backend)?,
+                min_retain: snapshot_min_retain,
+                ignore_perms,
+                web_listen,
+                web_token: web_token
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| std::env::var("RUSTSYNC_WEB_TOKEN").ok())
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+            };
+            let subscriber = SnapshotSubscriber::new(cfg)?;
+            subscriber.run_forever()?;
+        }
     }
     Ok(())
 }
@@ -424,6 +804,7 @@ fn run_remote(client: &mut RemoteClient, command: Command) -> Result<()> {
             output,
             include,
             exclude,
+            ignore_file: _,
         } => {
             let response: rustsync::operations::ScanResponse = client.call(
                 "POST",
@@ -576,7 +957,9 @@ fn run_remote(client: &mut RemoteClient, command: Command) -> Result<()> {
         Command::Serve { .. }
         | Command::ServeUpstream { .. }
         | Command::ConnectUpstream { .. }
-        | Command::TrackerServe { .. } => {
+        | Command::TrackerServe { .. }
+        | Command::PublishSnapshots { .. }
+        | Command::SubscribeSnapshots { .. } => {
             bail!("long-running listeners are managed locally; run this command without --server")
         }
     }

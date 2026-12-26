@@ -1,0 +1,1343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustsync WebUI</title>
+<style>
+:root {
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --surface-2: #f0f3f6;
+  --border: #d8dee4;
+  --text: #1f2328;
+  --muted: #59636e;
+  --accent: #0969da;
+  --accent-soft: rgba(9, 105, 218, 0.12);
+  --ok: #1a7f37;
+  --ok-soft: rgba(26, 127, 55, 0.12);
+  --warn: #9a6700;
+  --warn-soft: rgba(154, 103, 0, 0.14);
+  --err: #cf222e;
+  --err-soft: rgba(207, 34, 46, 0.12);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #21262d;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-soft: rgba(88, 166, 255, 0.15);
+    --ok: #3fb950;
+    --ok-soft: rgba(63, 185, 80, 0.16);
+    --warn: #d29922;
+    --warn-soft: rgba(210, 153, 34, 0.16);
+    --err: #f85149;
+    --err-soft: rgba(248, 81, 73, 0.16);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1117;
+  --surface: #161b22;
+  --surface-2: #21262d;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --accent-soft: rgba(88, 166, 255, 0.15);
+  --ok: #3fb950;
+  --ok-soft: rgba(63, 185, 80, 0.16);
+  --warn: #d29922;
+  --warn-soft: rgba(210, 153, 34, 0.16);
+  --err: #f85149;
+  --err-soft: rgba(248, 81, 73, 0.16);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+header {
+  position: sticky; top: 0; z-index: 30;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.brand-dot.scanning { background: var(--warn); }
+.brand-dot.syncing { background: var(--accent); }
+.brand-dot.reconnecting { background: var(--err); }
+.hdr-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+nav {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 16px;
+  display: flex; gap: 4px; overflow-x: auto;
+}
+.tab-btn {
+  background: transparent; border: none; border-bottom: 2px solid transparent;
+  color: var(--muted); padding: 10px 14px; cursor: pointer; font-size: 13px; font-weight: 600;
+  white-space: nowrap;
+}
+.tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+.tab-btn:hover { color: var(--text); }
+main { max-width: 1480px; margin: 0 auto; padding: 16px; }
+.panel { display: none; }
+.panel.active { display: block; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-bottom: 14px; }
+.grid-2 { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); margin-bottom: 14px; }
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 14px;
+}
+.card h3 { margin: 0 0 10px 0; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+.kpi-label { color: var(--muted); font-size: 12px; }
+.kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.kpi-sub { color: var(--muted); font-size: 11px; margin-top: 3px; }
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.badge.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+.badge.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.badge.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.badge.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 10px; font-size: 12px; }
+.kv .k { color: var(--muted); }
+.kv .v { word-break: break-all; }
+.progress-bar {
+  height: 10px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin: 8px 0;
+}
+.progress-fill { height: 100%; background: var(--accent); transition: width 0.3s ease; }
+.progress-fill.ok { background: var(--ok); }
+.toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
+}
+input[type="text"], input[type="password"], select, textarea {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 10px; font-size: 12px;
+}
+input[type="text"]:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+button {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.danger { background: var(--err-soft); color: var(--err); border-color: var(--err); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.banner {
+  background: var(--accent-soft); border: 1px solid var(--accent); color: var(--text);
+  border-radius: var(--radius); padding: 9px 12px; margin-bottom: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.banner.warn { background: var(--warn-soft); border-color: var(--warn); }
+.crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; }
+.crumbs a { color: var(--accent); text-decoration: none; cursor: pointer; font-weight: 600; }
+.crumbs a:hover { text-decoration: underline; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+th { background: var(--surface-2); color: var(--muted); font-weight: 600; white-space: nowrap; position: sticky; top: 0; }
+tr:last-child td { border-bottom: none; }
+tr:hover td { background: var(--accent-soft); }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.name-cell { display: flex; align-items: center; gap: 6px; min-width: 220px; }
+.name-link { color: var(--text); text-decoration: none; cursor: pointer; font-weight: 500; word-break: break-all; }
+.name-link.dir { color: var(--accent); font-weight: 600; }
+.name-link:hover { text-decoration: underline; }
+.pager { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; gap: 10px; flex-wrap: wrap; }
+.drawer-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 50; display: none;
+}
+.drawer-backdrop.open { display: block; }
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(620px, 96vw);
+  background: var(--surface); border-left: 1px solid var(--border);
+  z-index: 60; padding: 16px; overflow-y: auto; display: none;
+}
+.drawer.open { display: block; }
+.copy-btn { padding: 2px 6px; font-size: 11px; margin-left: 6px; }
+.toast {
+  position: fixed; bottom: 18px; right: 18px; z-index: 90;
+  background: var(--surface); border: 1px solid var(--accent); color: var(--text);
+  padding: 10px 14px; border-radius: var(--radius); box-shadow: 0 6px 20px rgba(0,0,0,0.25);
+  display: none; max-width: 420px;
+}
+.modal-bg {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 100;
+  display: none; align-items: center; justify-content: center;
+}
+.modal-bg.open { display: flex; }
+.modal { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; width: min(380px, 92vw); }
+textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+.chk { width: 15px; height: 15px; cursor: pointer; accent-color: var(--accent); }
+.muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="phaseDot" class="brand-dot"></span>
+    <span>rustsync</span>
+    <span id="hdrDevice" class="badge accent">-</span>
+    <span id="hdrRole" class="badge">-</span>
+    <span id="hdrPhase" class="badge">-</span>
+  </div>
+  <div class="hdr-meta">
+    <span id="hdrRates" class="mono muted">↑ 0 B/s · ↓ 0 B/s</span>
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+      <input id="autoRefresh" type="checkbox" checked> 自动刷新(3s)
+    </label>
+    <button id="btnRefreshNow" title="立即刷新">刷新</button>
+    <button id="btnTheme" title="切换浅色/深色主题">主题</button>
+    <button id="btnLogout" class="danger" style="display:none;" title="退出并清除本地持久化密钥">退出/清除密钥</button>
+  </div>
+</header>
+
+<nav>
+  <button class="tab-btn active" data-tab="overview">概览 Overview</button>
+  <button class="tab-btn" data-tab="snapshots" id="tabBtnSnapshots" style="display:none;">快照 Snapshots</button>
+  <button class="tab-btn" data-tab="files">文件与元数据 Explorer</button>
+  <button class="tab-btn" data-tab="peers">连接与传输 Peers</button>
+  <button class="tab-btn" data-tab="rules">同步规则 Selection &amp; .stignore</button>
+</nav>
+
+<main>
+  <!-- OVERVIEW TAB -->
+  <section id="tab-overview" class="panel active">
+    <div id="scanCard" class="card" style="margin-bottom:14px; display:none;">
+      <h3>
+        <span>首轮暖扫 / 索引进度</span>
+        <span id="scanBadge" class="badge warn">扫描中</span>
+      </h3>
+      <div class="progress-bar"><div id="scanBar" class="progress-fill" style="width:0%"></div></div>
+      <div class="grid" style="margin-bottom:6px;">
+        <div><span class="kpi-label">已处理条目</span><div id="scanEntries" class="mono">-</div></div>
+        <div><span class="kpi-label">已哈希数据 / 速率</span><div id="scanBytes" class="mono">-</div></div>
+        <div><span class="kpi-label">缓存命中 / 新哈希 / 目录</span><div id="scanBreakdown" class="mono">-</div></div>
+        <div><span class="kpi-label">Checkpoints / 耗时 / ETA</span><div id="scanEta" class="mono">-</div></div>
+      </div>
+      <div class="muted mono" style="font-size:11px;word-break:break-all;">当前文件：<span id="scanCurFile">-</span></div>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="kpi-label">已索引文件数</div><div id="kpiFiles" class="kpi-val">-</div><div id="kpiDirs" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">已索引总大小</div><div id="kpiSize" class="kpi-val">-</div><div id="kpiTombstones" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">SQLite 状态库体积</div><div id="kpiDbSize" class="kpi-val">-</div><div id="kpiDbBreakdown" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">Peer 连接 / 活跃传输</div><div id="kpiPeers" class="kpi-val">-</div><div id="kpiLastSync" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">累计传输 (↑ / ↓)</div><div id="kpiTransfer" class="kpi-val">-</div><div id="kpiTransferFiles" class="kpi-sub">-</div></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3><span>节点与共享配置</span><span id="cfgUptime" class="badge">-</span></h3>
+        <div id="kvNode" class="kv"></div>
+      </div>
+      <div class="card">
+        <h3><span>监听模式与文件系统能力</span><span id="cfgWatchBadge" class="badge ok">-</span></h3>
+        <div id="kvFs" class="kv"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SNAPSHOTS TAB -->
+  <section id="tab-snapshots" class="panel">
+    <div id="snapActiveCard" class="card" style="margin-bottom:14px;display:none;">
+      <h3>
+        <span id="snapActiveTitle">快照任务进行中</span>
+        <span id="snapActiveBadge" class="badge accent">-</span>
+      </h3>
+      <div class="progress-bar"><div id="snapActiveBar" class="progress-fill" style="width:0%"></div></div>
+      <div id="snapActiveDetail" class="mono muted">-</div>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="kpi-label">快照角色 / FS 后端</div><div id="snapKpiRole" class="kpi-val">-</div><div id="snapKpiFs" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">存活快照数</div><div id="snapKpiAlive" class="kpi-val">-</div><div id="snapKpiLatest" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">CoW Delta 节省率</div><div id="snapKpiSavings" class="kpi-val">-</div><div id="snapKpiBytes" class="kpi-sub">-</div></div>
+      <div class="card"><div class="kpi-label">发布 / 接收 / GC / 零传输</div><div id="snapKpiCounts" class="kpi-val">-</div><div id="snapKpiBch" class="kpi-sub">-</div></div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3>
+        <span>本地存活快照列表（按创建时间倒序）</span>
+        <span id="snapLocalCount" class="badge ok">0</span>
+      </h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Snapshot ID</th>
+              <th>创建时间</th>
+              <th>过期时间</th>
+              <th class="num">剩余有效期</th>
+              <th class="num">文件 / 目录</th>
+              <th class="num">总大小</th>
+              <th>Root Hash</th>
+            </tr>
+          </thead>
+          <tbody id="snapLocalTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="snapRemoteCard" class="card" style="display:none;">
+      <h3>
+        <span>发布端远端快照视图</span>
+        <span id="snapRemoteCount" class="badge accent">0</span>
+      </h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Snapshot ID</th>
+              <th>创建时间</th>
+              <th>过期时间</th>
+              <th class="num">剩余有效期</th>
+              <th class="num">文件数</th>
+              <th class="num">总大小</th>
+              <th>Root Hash</th>
+            </tr>
+          </thead>
+          <tbody id="snapRemoteTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- FILES EXPLORER TAB -->
+  <section id="tab-files" class="panel">
+    <div class="banner">
+      <span><strong>安全说明：</strong>取消勾选任何文件夹或文件<strong>仅停止同步</strong>，绝不删除本地磁盘文件，也绝不向对端发送删除指令。</span>
+      <span id="dirSummaryPill" class="badge accent">-</span>
+    </div>
+
+    <div id="pendingSelBar" class="banner warn" style="display:none;">
+      <span id="pendingSelText">有未保存的同步选择变更</span>
+      <div style="display:flex;gap:8px;">
+        <button id="btnApplySelection" class="primary">应用并热生效</button>
+        <button id="btnDiscardSelection">撤销草稿</button>
+      </div>
+    </div>
+
+    <div class="crumbs" id="breadcrumbs"></div>
+
+    <div class="toolbar">
+      <input id="searchInput" type="text" placeholder="搜索路径关键词（Enter）..." style="min-width:220px;">
+      <select id="filterSelect">
+        <option value="all">全部状态</option>
+        <option value="selected">仅已选中同步</option>
+        <option value="excluded">仅 UI 排除</option>
+        <option value="ignored">仅 .stignore / 内置忽略</option>
+        <option value="tombstone">仅已删除墓碑</option>
+        <option value="dirs">仅目录</option>
+        <option value="files">仅文件</option>
+      </select>
+      <select id="sortSelect">
+        <option value="name">按名称</option>
+        <option value="size">按总大小</option>
+        <option value="files">按递归文件数</option>
+        <option value="mtime">按修改时间</option>
+        <option value="updated_at">按最后同步/入库时间</option>
+      </select>
+      <select id="orderSelect">
+        <option value="asc">升序 ↑</option>
+        <option value="desc">降序 ↓</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:4px;">
+        <input id="showDiskChk" type="checkbox" checked> 显示磁盘未索引/已排除项
+      </label>
+      <button id="btnSearchGo">查询</button>
+      <button id="btnSearchClear">重置</button>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:34px;">同步</th>
+            <th>名称</th>
+            <th>状态</th>
+            <th class="num">递归文件/目录</th>
+            <th class="num">总大小</th>
+            <th>哈希</th>
+            <th>修改时间 (mtime)</th>
+            <th>最后同步/入库</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="treeTbody"></tbody>
+      </table>
+    </div>
+
+    <div class="pager">
+      <div id="pagerInfo" class="muted">-</div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <select id="limitSelect">
+          <option value="50">50/页</option>
+          <option value="100" selected>100/页</option>
+          <option value="200">200/页</option>
+        </select>
+        <button id="btnPrevPage">上一页</button>
+        <button id="btnNextPage">下一页</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- PEERS & ACTIVITY TAB -->
+  <section id="tab-peers" class="panel">
+    <div class="card" style="margin-bottom:14px;">
+      <h3><span>Peer 连接状态</span><span id="peersCountBadge" class="badge">0</span></h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>对端地址</th><th>设备名 / Peer ID</th><th>协议</th><th>状态</th>
+              <th>连接时长 / 重连</th><th>最后心跳 / 同步</th>
+              <th class="num">上传 (字节/文件)</th><th class="num">下载 (字节/文件)</th><th>最近错误</th>
+            </tr>
+          </thead>
+          <tbody id="peersTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3><span>实时传输队列</span><span id="transfersCountBadge" class="badge">0</span></h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>方向</th><th>路径</th><th>对端</th><th>进度</th><th class="num">字节 / 分片</th></tr>
+          </thead>
+          <tbody id="transfersTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>最近同步事件流（最多 200 条）</span>
+        <select id="eventFilter">
+          <option value="all">全部事件</option>
+          <option value="upload">upload</option>
+          <option value="download">download</option>
+          <option value="delete">delete</option>
+          <option value="archive">archive</option>
+          <option value="conflict">conflict</option>
+          <option value="selection">selection</option>
+          <option value="peer">peer</option>
+          <option value="scan">scan</option>
+          <option value="error">error</option>
+        </select>
+      </h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>类型</th><th>路径</th><th>对端</th><th>详情</th></tr></thead>
+          <tbody id="eventsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- RULES TAB -->
+  <section id="tab-rules" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h3><span>路径规则命中测试</span></h3>
+        <div class="toolbar">
+          <input id="testPathInput" type="text" placeholder="输入相对路径，如 projects/foo/node_modules" style="flex:1;">
+          <button id="btnTestPath" class="primary">测试命中</button>
+        </div>
+        <div id="testPathResult" class="mono" style="padding:8px;background:var(--surface-2);border-radius:6px;min-height:48px;">
+          输入相对路径点击测试，将解释命中的具体规则原因（included / ui-excluded / ui-re-included / stignore / builtin-ignored）。
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>WebUI 同步选择规则 (.sync/webui-selection.json)</span>
+          <button id="btnClearUiRules" class="danger">清空全部 UI 规则</button>
+        </h3>
+        <div class="muted" style="margin-bottom:8px;font-size:12px;">
+          与 <code>.stignore</code> 隔离存储，热更新无需重启；取消勾选绝不删除磁盘或对端文件。
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>动作</th><th>类型</th><th>路径</th><th>操作</th></tr></thead>
+            <tbody id="uiRulesTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span id="stignoreTitle">.stignore 规则文件</span>
+        <div style="display:flex;gap:8px;">
+          <button id="btnUnlockStignore">解锁编辑</button>
+          <button id="btnSaveStignore" class="primary" disabled>保存并热重载（自动备份）</button>
+        </div>
+      </h3>
+      <div class="muted" style="margin-bottom:8px;font-size:12px;">
+        默认只读以防误改；保存前自动创建 <code>.stignore.bak-YYYYMMDD-HHMMSS</code> 备份并热生效。
+      </div>
+      <textarea id="stignoreText" class="code" readonly></textarea>
+    </div>
+  </section>
+</main>
+
+<!-- METADATA DRAWER -->
+<div id="drawerBg" class="drawer-backdrop"></div>
+<aside id="entryDrawer" class="drawer">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+    <h3 id="drawerTitle" style="margin:0;word-break:break-all;">条目详情</h3>
+    <button id="btnCloseDrawer">关闭</button>
+  </div>
+  <div id="drawerBody"></div>
+</aside>
+
+<!-- AUTH MODAL -->
+<div id="authModal" class="modal-bg">
+  <div class="modal">
+    <h3 style="margin-top:0;">WebUI 访问认证</h3>
+    <p class="muted">当前实例已启用 Auth Key 鉴权。可使用带 <code>?key=&lt;KEY&gt;</code> 的首访链接，或在此输入访问密钥（验证后将持久保存在本浏览器中）：</p>
+    <input id="tokenInput" type="password" autocomplete="current-password" placeholder="输入 Auth Key" style="width:100%;margin-bottom:10px;">
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button id="btnLogin" class="primary">验证并持久记住</button>
+    </div>
+    <div id="authErr" style="color:var(--err);margin-top:8px;font-size:12px;"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const TOKEN_STORAGE_KEY = 'rustsync_web_token';
+  const state = {
+    tab: 'overview',
+    dir: '',
+    offset: 0,
+    limit: 100,
+    sort: 'name',
+    order: 'asc',
+    filter: 'all',
+    q: '',
+    showDisk: true,
+    total: 0,
+    pendingChanges: new Map(), // path -> { path, action, is_dir }
+    lastEvents: [],
+    stignoreLoaded: false,
+    authRequired: false,
+    authenticated: false,
+  };
+
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+  function fmtBytes(b) {
+    b = Number(b || 0);
+    if (b < 1024) return b + ' B';
+    const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+    let i = -1;
+    do { b /= 1024; i++; } while (b >= 1024 && i < units.length - 1);
+    return b.toFixed(b >= 100 ? 1 : 2) + ' ' + units[i];
+  }
+  function fmtNum(n) { return Number(n || 0).toLocaleString(); }
+  function fmtTime(ts) {
+    if (!ts || ts <= 0) return '-';
+    return new Date(ts * 1000).toLocaleString();
+  }
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.floor(Number(sec || 0)));
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+  function shortHash(h) {
+    if (!h || /^0+$/.test(h)) return '-';
+    return h.length > 14 ? h.slice(0, 12) + '…' : h;
+  }
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
+  }
+  function copyText(txt) {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(txt).then(() => toast('已复制: ' + txt.slice(0, 32)));
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = txt; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+      toast('已复制');
+    }
+  }
+  window._copy = copyText;
+
+  function getStoredToken() {
+    try { return localStorage.getItem(TOKEN_STORAGE_KEY) || ''; } catch (_) { return ''; }
+  }
+  function setStoredToken(tok) {
+    try {
+      if (tok) localStorage.setItem(TOKEN_STORAGE_KEY, tok);
+      else localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch (_) {}
+  }
+  function updateAuthUi() {
+    $('btnLogout').style.display = (state.authRequired && state.authenticated) ? '' : 'none';
+  }
+  function openAuthModal(errMsg) {
+    state.authenticated = false;
+    updateAuthUi();
+    $('authErr').textContent = errMsg || '';
+    $('authModal').classList.add('open');
+    setTimeout(() => { try { $('tokenInput').focus(); } catch (_) {} }, 50);
+  }
+  function extractAndCleanUrlKey() {
+    let found = null;
+    const keyNames = ['key', 'token', 'auth_key'];
+    const url = new URL(window.location.href);
+    let changed = false;
+    for (const name of keyNames) {
+      if (url.searchParams.has(name)) {
+        const v = url.searchParams.get(name);
+        if (found === null && v !== null) found = v.trim();
+        url.searchParams.delete(name);
+        changed = true;
+      }
+    }
+    if (url.hash && url.hash.length > 1) {
+      const rawHash = url.hash.slice(1);
+      const stripped = rawHash.startsWith('?') ? rawHash.slice(1) : rawHash;
+      if (/(^|&)(key|token|auth_key)=/.test(stripped)) {
+        const hp = new URLSearchParams(stripped);
+        for (const name of keyNames) {
+          if (hp.has(name)) {
+            const v = hp.get(name);
+            if (found === null && v !== null) found = v.trim();
+            hp.delete(name);
+            changed = true;
+          }
+        }
+        const rem = hp.toString();
+        url.hash = rem ? '#' + rem : '';
+      }
+    }
+    if (changed) {
+      const qs = url.searchParams.toString();
+      const cleanUrl = url.pathname + (qs ? '?' + qs : '') + url.hash;
+      try { window.history.replaceState(null, '', cleanUrl); } catch (_) {}
+    }
+    return found;
+  }
+
+  async function api(url, opts = {}) {
+    const headers = new Headers(opts.headers || {});
+    const stored = getStoredToken();
+    if (stored && !headers.has('Authorization') && !opts._skipStoredAuth) {
+      headers.set('Authorization', 'Bearer ' + stored);
+    }
+    const res = await fetch(url, { credentials: 'same-origin', ...opts, headers });
+    if (res.status === 401) {
+      if (!opts._noModalOn401) {
+        if (stored) setStoredToken('');
+        openAuthModal(stored ? '本地保存的 Auth Key 已失效，请重新输入或使用带 ?key= 的链接访问。' : '请输入 Auth Key 完成认证。');
+      }
+      const err = new Error('需要认证 (401)');
+      err.status = 401;
+      throw err;
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      const err = new Error(data.message || ('HTTP ' + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function loginWithToken(token) {
+    const res = await fetch('/api/v1/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Auth Key 无效');
+    }
+    state.authRequired = Boolean(data.auth_required);
+    state.authenticated = true;
+    if (state.authRequired) {
+      setStoredToken(token);
+    }
+    updateAuthUi();
+    return data;
+  }
+
+  // Theme toggle
+  const savedTheme = localStorage.getItem('rustsync_theme');
+  if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+  $('btnTheme').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('rustsync_theme', next);
+  };
+
+  // Auth login & logout
+  $('btnLogin').onclick = async () => {
+    $('authErr').textContent = '';
+    const tok = $('tokenInput').value.trim();
+    if (!tok) {
+      $('authErr').textContent = '请输入 Auth Key';
+      return;
+    }
+    try {
+      await loginWithToken(tok);
+      $('tokenInput').value = '';
+      $('authModal').classList.remove('open');
+      toast('认证成功，密钥已持久保存（下次无需再带 ?key=）');
+      refreshAll();
+    } catch (e) {
+      $('authErr').textContent = 'Auth Key 无效，请检查后重试（' + e.message + '）';
+    }
+  };
+  $('tokenInput').onkeydown = e => { if (e.key === 'Enter') $('btnLogin').click(); };
+
+  $('btnLogout').onclick = async () => {
+    setStoredToken('');
+    try {
+      await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch (_) {}
+    openAuthModal('已退出登录并清除本地持久化密钥。');
+    toast('已清除本地密钥与登录 Cookie');
+  };
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      state.tab = btn.dataset.tab;
+      $('tab-' + state.tab).classList.add('active');
+      if (state.tab === 'snapshots') loadSnapshots();
+      if (state.tab === 'files') loadTree();
+      if (state.tab === 'peers') loadPeers();
+      if (state.tab === 'rules') loadRules();
+    };
+  });
+
+  function renderSnapTable(tbodyId, list, nowMs, latestId) {
+    const tb = $(tbodyId);
+    if (!list || !list.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:14px;">暂无存活快照</td></tr>';
+      return;
+    }
+    tb.innerHTML = list.map(s => {
+      const remSecs = Math.max(0, Math.round((s.expires_at_ms - nowMs) / 1000));
+      const isLatest = latestId && s.snapshot_id === latestId;
+      const remBadge = remSecs === 0 ? 'err' : (remSecs < 300 ? 'warn' : 'ok');
+      return `<tr>
+        <td class="mono">${esc(s.snapshot_id)}${isLatest ? ' <span class="badge ok">LATEST</span>' : ''}</td>
+        <td class="mono">${fmtTime(Math.floor(s.created_at_ms / 1000))}</td>
+        <td class="mono">${fmtTime(Math.floor(s.expires_at_ms / 1000))}</td>
+        <td class="num"><span class="badge ${remBadge}">${fmtDur(remSecs)}</span></td>
+        <td class="num mono">${fmtNum(s.file_count)} / ${fmtNum(s.dir_count || 0)}</td>
+        <td class="num mono">${fmtBytes(s.total_bytes)}</td>
+        <td class="mono">${shortHash(s.root_hash)}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  async function loadSnapshots() {
+    const d = await api('/api/v1/snapshots');
+    if (!d.enabled || !d.snapshot) return;
+    const s = d.snapshot;
+    const nowMs = d.now_ms || Date.now();
+    $('tabBtnSnapshots').style.display = 'inline-block';
+    $('snapKpiRole').textContent = s.role.toUpperCase();
+    $('snapKpiFs').textContent = `FS: ${s.fs_backend} · piece=${fmtBytes(s.piece_size)} · min_retain=${s.min_retain}`;
+    $('snapKpiAlive').textContent = String((s.snapshots || []).length);
+    $('snapKpiLatest').textContent = s.local_latest_id ? `Latest: ${s.local_latest_id}` : '等待首个快照';
+    const pct = (s.stats.cow_savings_ratio * 100).toFixed(1) + '%';
+    $('snapKpiSavings').textContent = pct;
+    $('snapKpiBytes').textContent = `CoW 复用 ${fmtBytes(s.stats.bytes_cloned_cow)} · 下载 ${fmtBytes(s.stats.bytes_downloaded)} · 上传 ${fmtBytes(s.stats.bytes_uploaded)}`;
+    $('snapKpiCounts').textContent = `${s.stats.snapshots_published} / ${s.stats.snapshots_received} / ${s.stats.snapshots_expired_gc} / ${s.stats.snapshots_zero_transfer_skips}`;
+    $('snapKpiBch').textContent = `SUBVOL_DIFF=${s.stats.subvol_diff_builds} · EXTENT_DIFF=${s.stats.extent_diff_files} · 过期重试=${s.stats.snapshots_aborted_expired}`;
+
+    if (s.active_op) {
+      $('snapActiveCard').style.display = 'block';
+      $('snapActiveTitle').textContent = `${s.active_op.kind.toUpperCase()}: ${s.active_op.snapshot_id}`;
+      const p = s.active_op.total_bytes > 0 ? Math.min(100, (s.active_op.progress_bytes * 100) / s.active_op.total_bytes) : 0;
+      $('snapActiveBar').style.width = p.toFixed(1) + '%';
+      $('snapActiveBadge').textContent = p.toFixed(1) + '%';
+      $('snapActiveDetail').textContent = `${fmtBytes(s.active_op.progress_bytes)} / ${fmtBytes(s.active_op.total_bytes)} (${s.active_op.completed_pieces}/${s.active_op.total_pieces} pieces)`;
+    } else {
+      $('snapActiveCard').style.display = 'none';
+    }
+
+    $('snapLocalCount').textContent = String((s.snapshots || []).length);
+    renderSnapTable('snapLocalTbody', s.snapshots, nowMs, s.local_latest_id);
+
+    if (s.role === 'subscriber') {
+      $('snapRemoteCard').style.display = 'block';
+      $('snapRemoteCount').textContent = String((s.remote_snapshots || []).length);
+      renderSnapTable('snapRemoteTbody', s.remote_snapshots, nowMs, s.local_latest_id);
+    } else {
+      $('snapRemoteCard').style.display = 'none';
+    }
+  }
+
+  async function loadStatus() {
+    const d = await api('/api/v1/status');
+    const cfg = d.config;
+    if (d.snapshot_mode) {
+      $('tabBtnSnapshots').style.display = 'inline-block';
+    }
+    $('hdrDevice').textContent = cfg.device_name;
+    $('hdrRole').textContent = cfg.role.toUpperCase();
+    $('hdrPhase').textContent = d.phase.toUpperCase();
+    $('phaseDot').className = 'brand-dot ' + d.phase;
+    $('hdrRates').textContent = `↑ ${fmtBytes(d.totals.upload_rate_bps)}/s · ↓ ${fmtBytes(d.totals.download_rate_bps)}/s`;
+
+    $('kpiFiles').textContent = fmtNum(d.stats.file_count);
+    $('kpiDirs').textContent = `${fmtNum(d.stats.dir_count)} 个目录`;
+    $('kpiSize').textContent = fmtBytes(d.stats.total_size);
+    $('kpiTombstones').textContent = `墓碑: ${fmtNum(d.stats.tombstone_count)} · UI规则: ${d.selection.ui_rule_count}`;
+    $('kpiDbSize').textContent = fmtBytes(d.database.total_bytes);
+    $('kpiDbBreakdown').textContent = `DB ${fmtBytes(d.database.db_bytes)} + WAL ${fmtBytes(d.database.wal_bytes)}`;
+    $('kpiPeers').textContent = `${d.peers.connected} / ${d.peers.total}`;
+    $('kpiLastSync').textContent = `活跃传输: ${d.peers.active_transfers} · 最后同步: ${fmtTime(d.last_sync_at)}`;
+    $('kpiTransfer').textContent = `${fmtBytes(d.totals.bytes_uploaded)} / ${fmtBytes(d.totals.bytes_downloaded)}`;
+    $('kpiTransferFiles').textContent = `↑ ${fmtNum(d.totals.files_uploaded)} 文件 · ↓ ${fmtNum(d.totals.files_downloaded)} 文件`;
+    $('cfgUptime').textContent = '运行 ' + fmtDur(d.uptime_secs);
+
+    // Scan card
+    const sc = d.scan;
+    if (sc.active || sc.last_completed_at) {
+      $('scanCard').style.display = 'block';
+      const pct = sc.total_entries > 0 ? Math.min(100, (sc.processed_entries * 100 / sc.total_entries)) : (sc.active ? 0 : 100);
+      $('scanBar').style.width = pct.toFixed(1) + '%';
+      $('scanBar').className = 'progress-fill ' + (sc.active ? '' : 'ok');
+      $('scanBadge').textContent = sc.active ? `扫描中 ${pct.toFixed(1)}%` : '已完成';
+      $('scanBadge').className = 'badge ' + (sc.active ? 'warn' : 'ok');
+      $('scanEntries').textContent = `${fmtNum(sc.processed_entries)} / ${fmtNum(sc.total_entries)} (${pct.toFixed(1)}%)`;
+      $('scanBytes').textContent = `${fmtBytes(sc.hashed_bytes)} · ${sc.rate_mib_s.toFixed(1)} MiB/s`;
+      $('scanBreakdown').textContent = `${fmtNum(sc.cached_hits)} 命中 / ${fmtNum(sc.rehashed_files)} 哈希 / ${fmtNum(sc.dir_count)} 目录`;
+      $('scanEta').textContent = `ckpt=${sc.checkpoints} · ${fmtDur(sc.elapsed_secs)} · ETA ${sc.eta_secs != null ? fmtDur(sc.eta_secs) : '-'}`;
+      $('scanCurFile').textContent = sc.current_file || (sc.last_completed_at ? '上次完成: ' + fmtTime(sc.last_completed_at) : '-');
+    }
+
+    $('kvNode').innerHTML = [
+      ['共享根目录', `<span class="mono">${esc(cfg.root)}</span>`],
+      ['Share ID', `<span class="mono">${esc(cfg.share_id)}</span>`],
+      ['密钥类型 / 脱敏', `<span class="badge accent">Type ${esc(cfg.key_type)}</span> <span class="mono">${esc(cfg.key_masked)}</span>${cfg.read_only ? ' <span class="badge warn">只读</span>' : ''}`],
+      ['角色 / 端点', `<span class="mono">${esc(cfg.role)} · ${esc(cfg.endpoint)}</span>`],
+      ['Local Root Hash', `<span class="mono">${esc(d.local_root_hash || '-')}</span>`],
+      ['策略选项', `ignore_perms=${cfg.ignore_perms} · keep_alive=${cfg.keep_alive} · conflict=${esc(cfg.initial_conflict_policy)}`],
+      ['历史版本保留', cfg.versioning.enabled
+        ? `<span class="badge ok">staggered</span> 目录 <span class="mono">${esc(cfg.versioning.archive_dir)}</span> · 最长 ${Math.round(cfg.versioning.max_age_secs/86400)} 天`
+        : `<span class="badge">none</span>`],
+    ].map(([k,v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join('');
+
+    const caps = cfg.capabilities;
+    const capPill = (name, ok) => `<span class="badge ${ok ? 'ok' : ''}">${ok ? '✓' : '✗'} ${name}</span>`;
+    $('cfgWatchBadge').textContent = d.watch.active_mode;
+    $('kvFs').innerHTML = [
+      ['当前监听后端', `<span class="badge ok">${esc(d.watch.active_mode)}</span> (请求: ${esc(cfg.watch_mode_requested)})`],
+      ['内核 Watch 开销', `inotify watches = <strong>${d.watch.inotify_watches}</strong> · fanotify mark = <strong>${d.watch.fanotify_mark ? 1 : 0}</strong>`],
+      ['安全兜底巡检', cfg.rescan_interval_secs > 0 ? `每 ${cfg.rescan_interval_secs}s` : '已关闭'],
+      ['bcachefs 原生能力', [
+        capPill('bcachefs', caps.is_bcachefs),
+        capPill('JOURNAL_CHANGES', caps.journal_changes),
+        capPill('SUBVOL_DIFF', caps.subvol_diff),
+        capPill('EXTENT_DIFF', caps.extent_diff),
+        capPill('COMMIT_TMPFILE', caps.commit_tmpfile),
+        capPill('REFLINK', caps.reflink),
+      ].join(' ')],
+      ['忽略规则', `.stignore: ${d.selection.stignore_rule_count} 条 · WebUI 规则: ${d.selection.ui_rule_count} 条`],
+      ['数据库路径', `<span class="mono">${esc(d.database.path)}</span>`],
+    ].map(([k,v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join('');
+  }
+
+  function renderBreadcrumbs() {
+    const parts = state.dir ? state.dir.split('/') : [];
+    let html = `<a data-dir="">/ (根目录)</a>`;
+    let acc = '';
+    for (const p of parts) {
+      acc = acc ? acc + '/' + p : p;
+      html += ` <span class="muted">/</span> <a data-dir="${esc(acc)}">${esc(p)}</a>`;
+    }
+    $('breadcrumbs').innerHTML = html;
+    $('breadcrumbs').querySelectorAll('a').forEach(a => {
+      a.onclick = () => {
+        state.dir = a.dataset.dir;
+        state.offset = 0;
+        state.q = '';
+        $('searchInput').value = '';
+        loadTree();
+      };
+    });
+  }
+
+  function reasonBadge(reason, rule) {
+    const title = rule ? ` title="${esc(rule)}"` : '';
+    switch (reason) {
+      case 'included': return `<span class="badge ok"${title}>同步中</span>`;
+      case 'ui-re-included': return `<span class="badge accent"${title}>UI重选</span>`;
+      case 'ui-excluded': return `<span class="badge warn"${title}>UI排除</span>`;
+      case 'stignore': return `<span class="badge"${title}>.stignore</span>`;
+      case 'builtin-ignored': return `<span class="badge"${title}>内置忽略</span>`;
+      default: return `<span class="badge">${esc(reason)}</span>`;
+    }
+  }
+  function syncBadge(st) {
+    switch (st) {
+      case 'synced': return `<span class="badge ok">synced</span>`;
+      case 'syncing': return `<span class="badge accent">syncing</span>`;
+      case 'pending': return `<span class="badge warn">pending</span>`;
+      case 'remote-only': return `<span class="badge accent">remote-only</span>`;
+      case 'excluded': return `<span class="badge warn">excluded</span>`;
+      case 'deleted': return `<span class="badge err">deleted</span>`;
+      default: return `<span class="badge">${esc(st)}</span>`;
+    }
+  }
+
+  function updatePendingBar() {
+    const n = state.pendingChanges.size;
+    $('pendingSelBar').style.display = n > 0 ? 'flex' : 'none';
+    if (n > 0) {
+      const preview = Array.from(state.pendingChanges.values())
+        .slice(0, 3)
+        .map(c => `${c.action === 'include' ? '✓' : '✗'} ${c.path}`)
+        .join(', ');
+      $('pendingSelText').textContent = `待应用 ${n} 项选择变更：${preview}${n > 3 ? ' ...' : ''}`;
+    }
+  }
+
+  async function loadTree() {
+    renderBreadcrumbs();
+    const qs = new URLSearchParams({
+      dir: state.dir,
+      offset: String(state.offset),
+      limit: String(state.limit),
+      sort: state.sort,
+      order: state.order,
+      filter: state.filter,
+      show_disk: state.showDisk ? '1' : '0',
+    });
+    if (state.q) qs.set('q', state.q);
+    const d = await api('/api/v1/tree?' + qs.toString());
+    state.total = d.total;
+    const ds = d.dir_summary || {};
+    $('dirSummaryPill').textContent = `本层汇总: ${fmtNum(ds.file_count)} 文件 · ${fmtNum(ds.dir_count)} 目录 · ${fmtBytes(ds.total_size)}`;
+
+    const tbody = $('treeTbody');
+    if (!d.items.length) {
+      tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:20px;">当前视图无匹配条目</td></tr>`;
+    } else {
+      tbody.innerHTML = d.items.map(item => {
+        const pending = state.pendingChanges.get(item.path);
+        let chkState = item.selection_state;
+        if (pending) chkState = pending.action === 'include' ? 'checked' : 'unchecked';
+        const disabled = item.selection_state === 'ignored' ? 'disabled' : '';
+        const checked = chkState === 'checked' ? 'checked' : '';
+        const icon = item.is_dir ? '📁' : '📄';
+        const hashVal = item.is_dir ? item.metadata_hash : (item.file_hash || item.metadata_hash);
+        const countText = item.is_dir ? `${fmtNum(item.file_count)} / ${fmtNum(item.dir_count)}` : '-';
+        return `<tr data-path="${esc(item.path)}" data-dir="${item.is_dir ? '1' : '0'}">
+          <td><input type="checkbox" class="chk row-chk" data-path="${esc(item.path)}" data-isdir="${item.is_dir ? '1' : '0'}" data-indet="${chkState === 'indeterminate' ? '1' : '0'}" ${checked} ${disabled}></td>
+          <td>
+            <div class="name-cell">
+              <span>${icon}</span>
+              <a class="name-link ${item.is_dir ? 'dir' : ''}" data-open="${esc(item.path)}" data-isdir="${item.is_dir ? '1' : '0'}">${esc(state.q ? item.path : item.name)}</a>
+            </div>
+          </td>
+          <td>${reasonBadge(item.selection_reason, item.selection_rule)} ${syncBadge(item.sync_status)}</td>
+          <td class="num">${countText}</td>
+          <td class="num">${fmtBytes(item.size)}</td>
+          <td class="mono">${shortHash(hashVal)}${hashVal && !/^0+$/.test(hashVal) ? `<button class="copy-btn" onclick="_copy('${esc(hashVal)}')">复制</button>` : ''}</td>
+          <td class="mono">${fmtTime(item.mtime)}</td>
+          <td class="mono">${fmtTime(item.updated_at)}</td>
+          <td><button class="btn-detail" data-path="${esc(item.path)}">详情</button></td>
+        </tr>`;
+      }).join('');
+
+      tbody.querySelectorAll('.row-chk').forEach(chk => {
+        if (chk.dataset.indet === '1') chk.indeterminate = true;
+        chk.onchange = () => {
+          const path = chk.dataset.path;
+          const is_dir = chk.dataset.isdir === '1';
+          const action = chk.checked ? 'include' : 'exclude';
+          state.pendingChanges.set(path, { path, action, is_dir });
+          updatePendingBar();
+        };
+      });
+      tbody.querySelectorAll('.name-link').forEach(a => {
+        a.onclick = () => {
+          if (a.dataset.isdir === '1') {
+            state.dir = a.dataset.open;
+            state.offset = 0;
+            state.q = '';
+            $('searchInput').value = '';
+            loadTree();
+          } else {
+            openEntryDrawer(a.dataset.open);
+          }
+        };
+      });
+      tbody.querySelectorAll('.btn-detail').forEach(b => {
+        b.onclick = () => openEntryDrawer(b.dataset.path);
+      });
+    }
+
+    const from = d.total === 0 ? 0 : d.offset + 1;
+    const to = Math.min(d.total, d.offset + d.items.length);
+    $('pagerInfo').textContent = `显示 ${from} - ${to} / 共 ${fmtNum(d.total)} 项`;
+    $('btnPrevPage').disabled = state.offset === 0;
+    $('btnNextPage').disabled = state.offset + state.limit >= d.total;
+  }
+
+  async function openEntryDrawer(path) {
+    $('drawerTitle').textContent = path;
+    $('drawerBody').innerHTML = '<div class="muted">加载完整元数据...</div>';
+    $('drawerBg').classList.add('open');
+    $('entryDrawer').classList.add('open');
+    try {
+      const d = await api('/api/v1/entry?path=' + encodeURIComponent(path));
+      const m = d.metadata;
+      const hashRow = (label, val) => {
+        if (!val) return '';
+        return `<div class="k">${label}</div><div class="v mono">${esc(val)} <button class="copy-btn" onclick="_copy('${esc(val)}')">复制</button></div>`;
+      };
+      let html = `<div style="margin-bottom:10px;display:flex;gap:6px;flex-wrap:wrap;">
+        ${reasonBadge(d.selection.reason, d.selection.matched_rule)}
+        ${syncBadge(d.sync_status)}
+        <span class="badge">${d.is_dir ? '目录' : '文件'}</span>
+        <span class="badge">${d.on_disk ? '磁盘存在' : '磁盘不存在'}</span>
+      </div>`;
+      if (d.selection.matched_rule) {
+        html += `<div class="muted" style="margin-bottom:10px;">规则命中：<code>${esc(d.selection.matched_rule)}</code>${d.selection.matched_line ? ' (第 ' + d.selection.matched_line + ' 行)' : ''}</div>`;
+      }
+      if (d.dir_stats) {
+        html += `<h4>目录递归统计</h4><div class="kv" style="margin-bottom:12px;">
+          <div class="k">递归文件数</div><div class="v">${fmtNum(d.dir_stats.file_count)}</div>
+          <div class="k">递归子目录数</div><div class="v">${fmtNum(d.dir_stats.dir_count)}</div>
+          <div class="k">递归总大小</div><div class="v">${fmtBytes(d.dir_stats.total_size)} (${fmtNum(d.dir_stats.total_size)} B)</div>
+          <div class="k">墓碑数</div><div class="v">${fmtNum(d.dir_stats.tombstone_count)}</div>
+          <div class="k">最新 mtime</div><div class="v mono">${fmtTime(d.dir_stats.latest_mtime)}</div>
+          <div class="k">最新入库/同步</div><div class="v mono">${fmtTime(d.dir_stats.latest_updated_at)}</div>
+        </div>`;
+      }
+      if (m) {
+        html += `<h4>基础与时间元数据</h4><div class="kv" style="margin-bottom:12px;">
+          <div class="k">size / npieces</div><div class="v mono">${fmtBytes(m.size)} (${fmtNum(m.size)} B) · ${fmtNum(m.npieces)} pieces</div>
+          <div class="k">state / perm</div><div class="v mono">${esc(m.state)} · ${esc(m.perm_octal)} (${m.perm})</div>
+          <div class="k">mtime / mtime_ns</div><div class="v mono">${fmtTime(m.mtime)} (${m.mtime_ns})</div>
+          <div class="k">ctime_ns</div><div class="v mono">${m.ctime_ns}</div>
+          <div class="k">otime / time</div><div class="v mono">${fmtTime(m.otime)} / ${fmtTime(m.time)}</div>
+          <div class="k">updated_at</div><div class="v mono">${fmtTime(m.updated_at)}</div>
+          <div class="k">owner / write_times</div><div class="v mono">${esc(m.owner)} · writes=${m.write_times}</div>
+        </div>
+        <h4>完整哈希与签名</h4><div class="kv" style="margin-bottom:12px;">
+          ${hashRow('file_hash', m.file_hash)}
+          ${hashRow('metadata_hash', m.metadata_hash)}
+          ${hashRow('local_fingerprint', m.local_fingerprint)}
+          ${hashRow('sync_file_hash', m.sync_file_hash)}
+          ${hashRow('sync_fingerprint', m.sync_fingerprint)}
+          ${hashRow('sync_metadata_hash', m.sync_metadata_hash)}
+          ${hashRow('signature', m.signature)}
+        </div>`;
+        if (m.inode || m.change_cookie || m.bversion_hi || m.bversion_lo) {
+          html += `<h4>底层文件系统 / bcachefs 字段</h4><div class="kv" style="margin-bottom:12px;">
+            ${m.inode ? `<div class="k">inode</div><div class="v mono">${m.inode}</div>` : ''}
+            ${m.change_cookie ? `<div class="k">change_cookie</div><div class="v mono">${m.change_cookie}</div>` : ''}
+            ${(m.bversion_hi || m.bversion_lo) ? `<div class="k">bversion</div><div class="v mono">${m.bversion_hi}:${m.bversion_lo}</div>` : ''}
+          </div>`;
+        }
+      } else if (d.disk) {
+        html += `<h4>磁盘元数据（尚未入库或已排除）</h4><div class="kv" style="margin-bottom:12px;">
+          <div class="k">size</div><div class="v mono">${fmtBytes(d.disk.size)}</div>
+          <div class="k">inode / perm</div><div class="v mono">${d.disk.inode} · ${esc(d.disk.perm_octal)}</div>
+          <div class="k">mtime</div><div class="v mono">${fmtTime(d.disk.mtime)}</div>
+        </div>`;
+      }
+      if (d.archived_versions && d.archived_versions.length) {
+        html += `<h4>Staggered 历史归档版本 (${d.archived_versions.length})</h4><ul>` +
+          d.archived_versions.map(v => `<li class="mono">${esc(v.name)} — ${fmtBytes(v.size)} (${fmtTime(v.archived_at)})</li>`).join('') +
+          `</ul>`;
+      }
+      $('drawerBody').innerHTML = html;
+    } catch (e) {
+      $('drawerBody').innerHTML = `<div style="color:var(--err)">加载失败: ${esc(e.message)}</div>`;
+    }
+  }
+  $('btnCloseDrawer').onclick = $('drawerBg').onclick = () => {
+    $('drawerBg').classList.remove('open');
+    $('entryDrawer').classList.remove('open');
+  };
+
+  // Apply / Discard selection changes
+  $('btnApplySelection').onclick = async () => {
+    const changes = Array.from(state.pendingChanges.values());
+    if (!changes.length) return;
+    try {
+      await api('/api/v1/selection', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ changes }),
+      });
+      state.pendingChanges.clear();
+      updatePendingBar();
+      toast(`已保存并热生效 ${changes.length} 项选择规则（本地与对端文件未被删除）`);
+      loadTree();
+      loadStatus();
+    } catch (e) {
+      toast('保存失败: ' + e.message);
+    }
+  };
+  $('btnDiscardSelection').onclick = () => {
+    state.pendingChanges.clear();
+    updatePendingBar();
+    loadTree();
+  };
+
+  // Explorer controls
+  $('btnSearchGo').onclick = () => { state.q = $('searchInput').value.trim(); state.offset = 0; loadTree(); };
+  $('searchInput').onkeydown = e => { if (e.key === 'Enter') $('btnSearchGo').click(); };
+  $('btnSearchClear').onclick = () => {
+    state.q = ''; $('searchInput').value = ''; state.filter = 'all'; $('filterSelect').value = 'all';
+    state.offset = 0; loadTree();
+  };
+  $('filterSelect').onchange = () => { state.filter = $('filterSelect').value; state.offset = 0; loadTree(); };
+  $('sortSelect').onchange = () => { state.sort = $('sortSelect').value; state.offset = 0; loadTree(); };
+  $('orderSelect').onchange = () => { state.order = $('orderSelect').value; state.offset = 0; loadTree(); };
+  $('showDiskChk').onchange = () => { state.showDisk = $('showDiskChk').checked; state.offset = 0; loadTree(); };
+  $('limitSelect').onchange = () => { state.limit = Number($('limitSelect').value); state.offset = 0; loadTree(); };
+  $('btnPrevPage').onclick = () => { state.offset = Math.max(0, state.offset - state.limit); loadTree(); };
+  $('btnNextPage').onclick = () => { if (state.offset + state.limit < state.total) { state.offset += state.limit; loadTree(); } };
+
+  async function loadPeers() {
+    const d = await api('/api/v1/peers');
+    $('peersCountBadge').textContent = String(d.peers.length);
+    $('peersTbody').innerHTML = d.peers.length ? d.peers.map(p => {
+      const upDur = p.connected_at && !p.disconnected_at ? fmtDur(d.now - p.connected_at) : '-';
+      const stCls = (p.state === 'connected' || p.state === 'idle') ? 'ok' : (p.state === 'syncing' ? 'accent' : (p.state === 'reconnecting' ? 'warn' : 'err'));
+      return `<tr>
+        <td class="mono">${esc(p.address)}</td>
+        <td><div>${esc(p.device_name || '-')}</div><div class="mono muted">${shortHash(p.peer_id)}</div></td>
+        <td><span class="badge">${esc(p.protocol)}</span></td>
+        <td><span class="badge ${stCls}">${esc(p.state)}</span></td>
+        <td class="mono">${upDur} / 重连 ${p.reconnect_count}</td>
+        <td class="mono">${fmtTime(p.last_heartbeat_at)}<br><span class="muted">${fmtTime(p.last_sync_at)}</span></td>
+        <td class="num mono">${fmtBytes(p.bytes_uploaded)}<br><span class="muted">${fmtNum(p.files_uploaded)} 文件</span></td>
+        <td class="num mono">${fmtBytes(p.bytes_downloaded)}<br><span class="muted">${fmtNum(p.files_downloaded)} 文件</span></td>
+        <td style="color:var(--err);max-width:220px;word-break:break-word;">${esc(p.last_error || '')}</td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="9" class="muted" style="text-align:center;padding:16px;">暂无已连接或历史 Peer</td></tr>`;
+
+    $('transfersCountBadge').textContent = String(d.active_transfers.length);
+    $('transfersTbody').innerHTML = d.active_transfers.length ? d.active_transfers.map(t => {
+      const pct = t.total_bytes > 0 ? Math.min(100, t.transferred_bytes * 100 / t.total_bytes) : 0;
+      return `<tr>
+        <td><span class="badge ${t.direction === 'upload' ? 'accent' : 'ok'}">${esc(t.direction)}</span></td>
+        <td class="mono">${esc(t.path)}</td>
+        <td class="mono">${esc(t.peer_address)}</td>
+        <td style="min-width:140px;"><div class="progress-bar" style="margin:0;"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div></td>
+        <td class="num mono">${fmtBytes(t.transferred_bytes)} / ${fmtBytes(t.total_bytes)} (${t.completed_pieces}/${t.total_pieces})</td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="5" class="muted" style="text-align:center;padding:14px;">当前无活跃文件传输</td></tr>`;
+
+    state.lastEvents = d.events;
+    renderEvents();
+  }
+
+  function renderEvents() {
+    const f = $('eventFilter').value;
+    const evs = state.lastEvents.filter(e => f === 'all' || e.kind === f);
+    $('eventsTbody').innerHTML = evs.length ? evs.map(e => {
+      const cls = e.kind === 'error' ? 'err' : (e.kind === 'conflict' || e.kind === 'archive' ? 'warn' : (e.kind === 'download' || e.kind === 'upload' ? 'ok' : 'accent'));
+      return `<tr>
+        <td class="mono" style="white-space:nowrap;">${fmtTime(e.timestamp)}</td>
+        <td><span class="badge ${cls}">${esc(e.kind)}</span></td>
+        <td class="mono">${esc(e.path || '-')}</td>
+        <td class="mono">${esc(e.peer || '-')}</td>
+        <td>${esc(e.detail)}</td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="5" class="muted" style="text-align:center;padding:14px;">暂无事件</td></tr>`;
+  }
+  $('eventFilter').onchange = renderEvents;
+
+  async function loadRules() {
+    const sel = await api('/api/v1/selection');
+    const rules = sel.config.rules || [];
+    $('uiRulesTbody').innerHTML = rules.length ? rules.map(r => `<tr>
+      <td><span class="badge ${r.action === 'include' ? 'ok' : 'warn'}">${esc(r.action)}</span></td>
+      <td>${r.is_dir ? '目录' : '文件'}</td>
+      <td class="mono">${esc(r.path)}</td>
+      <td><button class="btn-del-rule" data-path="${esc(r.path)}">删除</button></td>
+    </tr>`).join('') : `<tr><td colspan="4" class="muted" style="text-align:center;padding:14px;">暂无自定义 UI 规则（默认同步全部非忽略文件）</td></tr>`;
+    $('uiRulesTbody').querySelectorAll('.btn-del-rule').forEach(btn => {
+      btn.onclick = async () => {
+        const next = rules.filter(r => r.path !== btn.dataset.path);
+        await api('/api/v1/selection', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rules: next }),
+        });
+        toast('已移除规则并热生效');
+        loadRules();
+      };
+    });
+
+    if (!state.stignoreLoaded || $('stignoreText').readOnly) {
+      const st = await api('/api/v1/stignore');
+      $('stignoreTitle').textContent = `.stignore (${st.path}) — ${st.line_count} 行 / ${st.rule_count} 条规则`;
+      $('stignoreText').value = st.content;
+      state.stignoreLoaded = true;
+    }
+  }
+
+  $('btnClearUiRules').onclick = async () => {
+    if (!confirm('确认清空全部 WebUI 同步选择规则并恢复默认全选同步吗？')) return;
+    await api('/api/v1/selection', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rules: [] }),
+    });
+    toast('已清空全部 UI 规则并热生效');
+    loadRules();
+    loadStatus();
+  };
+
+  $('btnTestPath').onclick = async () => {
+    const p = $('testPathInput').value.trim();
+    if (!p) return;
+    try {
+      const r = await api('/api/v1/selection/test?path=' + encodeURIComponent(p));
+      const e = r.explanation;
+      $('testPathResult').innerHTML =
+        `<div>结果: ${e.allowed ? '<span class="badge ok">允许同步</span>' : '<span class="badge warn">已排除/忽略</span>'} · 原因: ${reasonBadge(e.reason, e.matched_rule)} · 遍历子树: <strong>${r.allows_traversal}</strong></div>` +
+        `<div class="muted" style="margin-top:4px;">命中规则: ${esc(e.matched_rule || '无（默认同步）')}${e.matched_line ? ' (行号 #' + e.matched_line + ')' : ''}</div>`;
+    } catch (e) {
+      $('testPathResult').textContent = '错误: ' + e.message;
+    }
+  };
+  $('testPathInput').onkeydown = e => { if (e.key === 'Enter') $('btnTestPath').click(); };
+
+  $('btnUnlockStignore').onclick = () => {
+    $('stignoreText').readOnly = false;
+    $('btnSaveStignore').disabled = false;
+    toast('已解锁 .stignore 编辑（保存时将自动备份）');
+  };
+  $('btnSaveStignore').onclick = async () => {
+    try {
+      const r = await api('/api/v1/stignore', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: $('stignoreText').value }),
+      });
+      $('stignoreText').readOnly = true;
+      $('btnSaveStignore').disabled = true;
+      toast(`已保存 .stignore (${r.rule_count} 条规则)${r.backup ? '，备份: ' + r.backup : ''}`);
+      loadRules();
+      loadStatus();
+    } catch (e) {
+      toast('保存 .stignore 失败: ' + e.message);
+    }
+  };
+
+  async function refreshAll() {
+    try {
+      await loadStatus();
+      if (state.tab === 'snapshots') await loadSnapshots();
+      else if (state.tab === 'peers') await loadPeers();
+      else if (state.tab === 'rules') await loadRules();
+    } catch (_) {}
+  }
+
+  $('btnRefreshNow').onclick = () => {
+    refreshAll();
+    if (state.tab === 'files') loadTree();
+  };
+
+  setInterval(() => {
+    if ($('autoRefresh').checked && state.authenticated) {
+      refreshAll();
+    }
+  }, 3000);
+
+  async function bootstrapAuth() {
+    const urlKey = extractAndCleanUrlKey();
+    if (urlKey !== null) {
+      if (!urlKey) {
+        setStoredToken('');
+        openAuthModal('URL 中携带的 Auth Key 为空，请检查访问链接。');
+        return;
+      }
+      try {
+        await loginWithToken(urlKey);
+        $('authModal').classList.remove('open');
+        toast('Auth Key 验证通过并已持久存储，后续访问无需再携带 ?key=');
+        await refreshAll();
+        return;
+      } catch (e) {
+        setStoredToken('');
+        openAuthModal('URL 中的 Auth Key 无效，请检查链接或手动输入正确密钥。');
+        return;
+      }
+    }
+
+    // No URL key: verify existing HttpOnly Cookie or localStorage fallback.
+    try {
+      const check = await api('/api/v1/auth/check', { _noModalOn401: true });
+      state.authRequired = Boolean(check.auth_required);
+      state.authenticated = true;
+      updateAuthUi();
+      // If WebView cleared cookies but localStorage still holds a valid key,
+      // silently re-seed the long-lived HttpOnly cookie.
+      const stored = getStoredToken();
+      if (state.authRequired && !check.has_cookie && stored) {
+        loginWithToken(stored).catch(() => {});
+      }
+      await refreshAll();
+    } catch (e) {
+      const hadStored = Boolean(getStoredToken());
+      if (hadStored) setStoredToken('');
+      openAuthModal(hadStored
+        ? '本地持久化的 Auth Key 已失效，请重新输入或使用带 ?key= 的链接访问。'
+        : '请输入 Auth Key，或使用带 ?key=<KEY> 的链接首次访问。');
+    }
+  }
+
+  bootstrapAuth();
+})();
+</script>
+</body>
+</html>

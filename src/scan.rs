@@ -18,6 +18,8 @@ pub fn scan_root_with_selection(root: &Path, selection: &SyncSelection) -> Resul
         bail!("scan root is not a directory: {}", root.display());
     }
     let mut entries = Vec::new();
+    let mut skipped_symlinks = 0usize;
+    let mut skipped_special = 0usize;
     for item in WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
@@ -27,8 +29,7 @@ pub fn scan_root_with_selection(root: &Path, selection: &SyncSelection) -> Resul
                 return true;
             }
             let path = relative.to_string_lossy().replace('\\', "/");
-            !path.split('/').any(|part| part == ".sync")
-                && selection.allows_traversal(&path, item.file_type().is_dir())
+            selection.allows_traversal(&path, item.file_type().is_dir())
         })
     {
         let item = item.with_context(|| format!("walking {}", root.display()))?;
@@ -40,14 +41,12 @@ pub fn scan_root_with_selection(root: &Path, selection: &SyncSelection) -> Resul
             continue;
         }
         let path = relative.to_string_lossy().replace('\\', "/");
-        if path.split('/').any(|part| part == ".sync") {
-            continue;
-        }
         if !selection.allows_path(&path) {
             continue;
         }
         if item.file_type().is_symlink() {
-            bail!("symlinks are not supported: {}", item.path().display());
+            skipped_symlinks += 1;
+            continue;
         }
         let metadata = item
             .metadata()
@@ -80,8 +79,14 @@ pub fn scan_root_with_selection(root: &Path, selection: &SyncSelection) -> Resul
                 pieces,
             });
         } else {
-            bail!("unsupported filesystem entry: {}", item.path().display());
+            skipped_special += 1;
+            continue;
         }
+    }
+    if skipped_symlinks > 0 || skipped_special > 0 {
+        eprintln!(
+            "[rustsync] scan skipped {skipped_symlinks} symlink(s) and {skipped_special} special file(s)"
+        );
     }
     Manifest::new(entries)
 }

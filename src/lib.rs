@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod apply;
+pub mod bcachefs;
 pub mod bencode;
 pub mod caller_error;
 pub mod client;
@@ -16,6 +17,11 @@ pub mod secret;
 pub mod selective;
 pub mod server;
 pub mod server_state;
+pub mod snapshot_fs;
+pub mod snapshot_manifest;
+pub mod snapshot_node;
+pub mod snapshot_policy;
+pub mod snapshot_protocol;
 pub mod srpeh;
 pub mod state;
 pub mod sync_link;
@@ -24,5 +30,8 @@ pub mod sync_session;
 pub mod sync_state;
 pub mod tls;
 pub mod tracker;
+pub mod versioning;
+pub mod watcher;
+pub mod webui;
 
 pub use model::{Entry, EntryKind, Manifest};
