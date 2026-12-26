@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Linux file synchronization core with upstream discovery/key compatibility"
-repository = "https://github.com/Reverse-Engineered-Android/rustsync"
+repository = "https://github.com/vincent-163/rustsync"
 
 [dependencies]
 anyhow = "1.0"

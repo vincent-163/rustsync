@@ -48,9 +48,9 @@ Version: $version
 Section: net
 Priority: optional
 Architecture: $deb_arch
-Maintainer: Reverse-Engineered-Android maintainers <Reverse-Engineered-Android@users.noreply.github.com>
+Maintainer: vincent-163 <vincent-163@users.noreply.github.com>
 Installed-Size: $installed_size
-Homepage: https://github.com/Reverse-Engineered-Android/rustsync
+Homepage: https://github.com/vincent-163/rustsync
 Description: Linux file synchronization CLI
  Portable rustsync executable with vendored cryptography and no external
  shared-library runtime dependencies.
