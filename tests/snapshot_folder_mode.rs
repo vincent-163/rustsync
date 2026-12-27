@@ -1001,3 +1001,99 @@ fn live_bcachefs_snapshot_folder_mode_e2e() {
     );
     sp_handle.stop();
 }
+
+#[test]
+fn publisher_abort_mid_full_stream_with_saturated_scan_channel_never_deadlocks() {
+    use rustsync::snapshot_protocol::{
+        read_frame_blocking, write_frame, SnapshotControlMsg, SnapshotFrame,
+        SNAPSHOT_PROTOCOL_VERSION,
+    };
+    use rustsync::tls::connect_psk;
+
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let snap_dir = tmp.path().join("snaps");
+    fs::create_dir_all(&src).unwrap();
+    // Create 20 dirs x 150 files = 3,000 files so 16 scanner threads saturate `scan_tx` (cap=8).
+    for d in 0..20 {
+        let dir = src.join(format!("dir-{d:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..150 {
+            fs::write(dir.join(format!("f-{f:03}.txt")), b"payload").unwrap();
+        }
+    }
+
+    let key = ShareKey::generate_read_write();
+    let mut pub_cfg = make_pub_cfg(&src, Some(&snap_dir), key.clone(), 3600.0, false);
+    pub_cfg.io_concurrency = 16;
+    let pub_srv = SnapshotPublisher::start_with_backend(pub_cfg, MockSnapshotFsBackend::new())
+        .unwrap();
+    let s1 = pub_srv.publish_once(Some(3600.0)).unwrap();
+    let dispatcher = pub_srv.dispatcher();
+    let handle = pub_srv.spawn_background();
+
+    // Connect a raw subscriber that starts SyncSnapshot with max_batch_entries=64,
+    // waits until in-flight window & scanner channel are saturated, then abruptly drops TCP.
+    let stream = TcpStream::connect(handle.local_addr()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut tls = connect_psk(stream, &key).unwrap();
+    write_frame(
+        &mut tls,
+        &SnapshotFrame::Control(SnapshotControlMsg::Hello {
+            protocol: SNAPSHOT_PROTOCOL_VERSION.to_owned(),
+            share_id_hex: hex::encode(key.share_id()),
+            device_name: "abrupt-client".to_owned(),
+            peer_id_hex: "aa".repeat(20),
+        }),
+    )
+    .unwrap();
+    match read_frame_blocking(&mut tls).unwrap() {
+        SnapshotFrame::Control(SnapshotControlMsg::HelloAck { .. }) => {}
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    write_frame(
+        &mut tls,
+        &SnapshotFrame::Control(SnapshotControlMsg::SyncSnapshot {
+            target_snapshot_id: s1.snapshot_id.clone(),
+            owned_snapshot_ids: Vec::new(),
+            seed_verify: "mtime-size".to_owned(),
+            ignore_perms: true,
+            max_batch_entries: 64,
+            max_batch_bytes: 1024 * 1024,
+        }),
+    )
+    .unwrap();
+
+    // Read SyncStart + a couple FullBatchMeta frames so scanner workers fill scan_tx & block.
+    let mut got_batches = 0;
+    while got_batches < 4 {
+        match read_frame_blocking(&mut tls).unwrap() {
+            SnapshotFrame::Control(SnapshotControlMsg::SyncStart { .. }) => {}
+            SnapshotFrame::FullBatchMeta(_) => got_batches += 1,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(dispatcher.active_lease_count(), 1);
+
+    // Abruptly disconnect without sending NeedFiles!
+    drop(tls);
+
+    // Publisher handler MUST exit `thread::scope` cleanly (releasing ConnLease) within 3s!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if dispatcher.active_lease_count() == 0 && dispatcher.active_connection_count() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        dispatcher.active_lease_count(),
+        0,
+        "publisher deadlocked in thread::scope after abrupt mid-stream disconnect (ConnLease leaked!)"
+    );
+    assert_eq!(dispatcher.active_connection_count(), 0);
+
+    handle.stop();
+}

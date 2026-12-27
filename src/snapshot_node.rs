@@ -71,7 +71,8 @@ const DEFAULT_MAX_BATCH_ENTRIES: u32 = 1024;
 const DEFAULT_MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IN_FLIGHT_BATCHES: usize = 8;
 const PING_INTERVAL_SECS: u64 = 15;
-const CLIENT_IDLE_DROP_SECS: u64 = 180;
+const CLIENT_IDLE_DROP_SECS: u64 = 300;
+const SUBSCRIBER_IDLE_DROP_SECS: u64 = 120;
 const PROGRESS_LOG_INTERVAL_SECS: u64 = 10;
 
 pub fn now_unix_ms() -> i64 {
@@ -1587,6 +1588,7 @@ fn handle_publisher_client_inner(
                         conn_lease.release();
                         inner.web_runtime.peer_state(peer_key, "idle", None);
                         res?;
+                        last_activity = Instant::now();
                     }
                     SnapshotFrame::Control(_) => {}
                     other => bail!("unexpected client frame: {other:?}"),
@@ -3234,8 +3236,11 @@ fn serve_full_streaming_sync(
             Ok(())
         })();
 
-        cancel.store(true, Ordering::SeqCst);
-        dir_cv.notify_all();
+        {
+            let _guard = dir_state.lock().unwrap();
+            cancel.store(true, Ordering::SeqCst);
+            dir_cv.notify_all();
+        }
         drop(read_req_tx);
         drop(scan_rx);
         drop(wire_out_rx);
@@ -3940,6 +3945,7 @@ fn run_subscriber_session(inner: &SubscriberInner) -> Result<()> {
     let mut skip_ids: HashSet<String> = HashSet::new();
     let mut ping_seq = 1_u64;
     let mut last_ping = Instant::now();
+    let mut last_peer_rx = Instant::now();
     let mut last_gc = Instant::now();
 
     while !inner.stop.load(Ordering::Relaxed) {
@@ -3972,6 +3978,7 @@ fn run_subscriber_session(inner: &SubscriberInner) -> Result<()> {
                     remote_snaps = list2;
                 }
             }
+            last_peer_rx = Instant::now();
             inner.sync_web_state(Some(&remote_snaps));
             continue;
         }
@@ -3981,6 +3988,7 @@ fn run_subscriber_session(inner: &SubscriberInner) -> Result<()> {
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(500)));
         if let Some(frame) = try_read_frame(&mut tls)? {
+            last_peer_rx = Instant::now();
             match frame {
                 SnapshotFrame::Control(SnapshotControlMsg::SnapshotListUpdate {
                     server_now_ms: now2,
@@ -4000,17 +4008,25 @@ fn run_subscriber_session(inner: &SubscriberInner) -> Result<()> {
                 }
                 _ => {}
             }
-        } else if last_ping.elapsed() >= Duration::from_secs(PING_INTERVAL_SECS) {
-            write_frame(
-                &mut tls,
-                &SnapshotFrame::Control(SnapshotControlMsg::Ping {
-                    seq: ping_seq,
-                    lease_snapshot_id: None,
-                    base_lease_snapshot_id: None,
-                }),
-            )?;
-            ping_seq += 1;
-            last_ping = Instant::now();
+        } else {
+            if last_peer_rx.elapsed() > Duration::from_secs(SUBSCRIBER_IDLE_DROP_SECS) {
+                bail!(
+                    "publisher idle timeout in session loop (no frames/Pong for {}s)",
+                    last_peer_rx.elapsed().as_secs()
+                );
+            }
+            if last_ping.elapsed() >= Duration::from_secs(PING_INTERVAL_SECS) {
+                write_frame(
+                    &mut tls,
+                    &SnapshotFrame::Control(SnapshotControlMsg::Ping {
+                        seq: ping_seq,
+                        lease_snapshot_id: None,
+                        base_lease_snapshot_id: None,
+                    }),
+                )?;
+                ping_seq += 1;
+                last_ping = Instant::now();
+            }
         }
     }
     Ok(())
@@ -4588,6 +4604,7 @@ fn receive_full_streaming(
     let batch_rx = Mutex::new(batch_rx);
     let (res_tx, res_rx) = mpsc::sync_channel::<Result<BatchWorkerResult>>(MAX_IN_FLIGHT_BATCHES * 2);
     let cancel = AtomicBool::new(false);
+    let deferred_dir_modes: Mutex<Vec<(PathBuf, u32, i64)>> = Mutex::new(Vec::new());
 
     let mut files_processed = 0_u64;
     let mut dirs_processed = 0_u64;
@@ -4608,6 +4625,7 @@ fn receive_full_streaming(
             let batch_rx = &batch_rx;
             let res_tx = res_tx.clone();
             let cancel = &cancel;
+            let deferred_dir_modes = &deferred_dir_modes;
             let target_id = target.snapshot_id.clone();
             scope.spawn(move || {
                 loop {
@@ -4627,6 +4645,7 @@ fn receive_full_streaming(
                         &batch,
                         ignore_perms,
                         cancel,
+                        deferred_dir_modes,
                     );
                     if res_tx.send(out).is_err() {
                         break;
@@ -4644,6 +4663,7 @@ fn receive_full_streaming(
         let mut queued_to_workers: VecDeque<FullBatchMetaPayload> = VecDeque::new();
         let mut ping_seq = 1_u64;
         let mut last_ping = Instant::now();
+        let mut last_peer_rx = Instant::now();
         let mut last_log = Instant::now();
         let mut sync_end_received: Option<(String, u64, u64, u64)> = None;
         let mut expired_remote = false;
@@ -4707,6 +4727,7 @@ fn receive_full_streaming(
                         break;
                     };
                     read_any = true;
+                    last_peer_rx = Instant::now();
                     match frame {
                         SnapshotFrame::FullBatchMeta(batch) => {
                             let canonical = encode_full_batch_raw(&batch);
@@ -4894,6 +4915,13 @@ fn receive_full_streaming(
                     }
                 }
 
+                if last_peer_rx.elapsed() > Duration::from_secs(SUBSCRIBER_IDLE_DROP_SECS) {
+                    bail!(
+                        "full-streaming publisher idle timeout (no frames/Pong for {}s)",
+                        last_peer_rx.elapsed().as_secs()
+                    );
+                }
+
                 if wrote == 0 && !read_any {
                     conn.poll_wait(15);
                 }
@@ -4924,6 +4952,15 @@ fn receive_full_streaming(
             Err(err)
         }
         Ok(SyncOutcome::Committed) => {
+            if !ignore_perms {
+                let mut dirs = deferred_dir_modes.into_inner().unwrap_or_default();
+                // Apply restricted directory modes deepest-first right before sealing RO snapshot.
+                dirs.sort_by(|a, b| b.0.as_os_str().len().cmp(&a.0.as_os_str().len()));
+                for (abs, mode, mtime_ns) in dirs {
+                    let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(mode));
+                    set_path_mtime_ns(&abs, mtime_ns);
+                }
+            }
             let subvol_id = inner
                 .backend
                 .create_ro_snapshot(&inner.staging_path, final_snap_path)?;
@@ -5005,6 +5042,7 @@ fn process_subscriber_batch(
     batch: &FullBatchMetaPayload,
     ignore_perms: bool,
     cancel: &AtomicBool,
+    deferred_dir_modes: &Mutex<Vec<(PathBuf, u32, i64)>>,
 ) -> Result<BatchWorkerResult> {
     // 1. Create directories first.
     for d in &batch.dirs {
@@ -5021,7 +5059,14 @@ fn process_subscriber_batch(
         }
         fs::create_dir_all(&abs)?;
         if !ignore_perms {
-            let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(d.mode));
+            // Keep owner rwx (`0o700`) while concurrent workers are still populating
+            // staging; defer restricted modes (e.g. `0o555`) until right before seal.
+            let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(d.mode | 0o700));
+            if (d.mode & 0o700) != 0o700 {
+                if let Ok(mut guard) = deferred_dir_modes.lock() {
+                    guard.push((abs.clone(), d.mode, d.mtime_ns));
+                }
+            }
         }
         set_path_mtime_ns(&abs, d.mtime_ns);
     }

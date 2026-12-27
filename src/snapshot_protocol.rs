@@ -920,9 +920,13 @@ impl<'a> NonBlockingFrameConn<'a> {
 
     /// Flush all queued outbound frames before leaving nonblocking mode.
     pub fn flush_all(&mut self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while self.has_pending_writes() {
-            self.drive_writes()?;
+            let n = self.drive_writes()?;
             if self.has_pending_writes() {
+                if n == 0 && std::time::Instant::now() >= deadline {
+                    bail!("timeout flushing outbound snapshot frames");
+                }
                 self.poll_wait(20);
             }
         }
