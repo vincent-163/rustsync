@@ -971,6 +971,23 @@ pub fn clone_file_range(
     Ok(())
 }
 
+/// Zero-copy clone an entire file from `src` to `dst` using `FICLONERANGE` with
+/// `src_length = 0` (kernel clones from offset 0 to exact EOF, even when the
+/// file size is not 4 KiB-aligned).
+pub fn clone_whole_file(src: &File, dst: &File) -> io::Result<()> {
+    let req = FileCloneRange {
+        src_fd: i64::from(src.as_raw_fd()),
+        src_offset: 0,
+        src_length: 0,
+        dest_offset: 0,
+    };
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONERANGE, &req) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Apply Linux `F_SET_RW_HINT` write lifetime hint (best-effort, ignores unsupported errors).
 pub fn set_write_life_hint(file: &File, hint: u64) -> io::Result<()> {
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), F_SET_RW_HINT, &hint as *const u64) };

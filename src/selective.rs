@@ -505,7 +505,10 @@ pub fn is_builtin_ignored(path: &str) -> bool {
         return false;
     }
     for part in normalized.split('/') {
-        if matches!(part, ".sync" | ".stversions" | ".stfolder") {
+        if matches!(
+            part,
+            ".sync" | ".stversions" | ".stfolder" | ".rustsync-snapshots"
+        ) {
             return true;
         }
         if part.starts_with(".stignore") {

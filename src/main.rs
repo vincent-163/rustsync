@@ -278,10 +278,13 @@ enum Command {
         listen: String,
     },
     /// Publish periodic atomic CoW filesystem snapshots with memoryless Poisson triggering
-    /// and heavy-tailed logarithmic TTL retention (`rustsync-snapshot/1` over TLS-PSK).
+    /// and heavy-tailed logarithmic TTL retention (`rustsync-snapshot/2` over TLS-PSK).
     PublishSnapshots {
         /// Source subvolume / ZFS dataset root directory to snapshot.
         root: PathBuf,
+        /// Optional relative subdirectory inside `root` (e.g. `Sync/all`) to index and serve.
+        #[arg(long)]
+        subpath: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:22090")]
         listen: String,
         /// Share key (also reads `RUSTSYNC_KEY`).
@@ -357,6 +360,9 @@ enum Command {
         snapshot_min_retain: usize,
         #[arg(long)]
         ignore_perms: bool,
+        /// Optional local directory on the same CoW filesystem to zero-copy seed from (`FICLONERANGE`).
+        #[arg(long)]
+        seed_from: Option<PathBuf>,
         /// Optional embedded WebUI listen address (disabled when omitted).
         #[arg(long)]
         web_listen: Option<String>,
@@ -682,6 +688,7 @@ fn main() -> Result<()> {
         }
         Command::PublishSnapshots {
             root,
+            subpath,
             listen,
             key,
             device_name,
@@ -721,6 +728,7 @@ fn main() -> Result<()> {
             }
             let cfg = PublisherConfig {
                 root,
+                subpath,
                 snapshot_dir,
                 listen,
                 key: ShareKey::parse(&raw_key)?,
@@ -759,6 +767,7 @@ fn main() -> Result<()> {
             snapshot_fs_backend,
             snapshot_min_retain,
             ignore_perms,
+            seed_from,
             web_listen,
             web_token,
         } => {
@@ -782,6 +791,7 @@ fn main() -> Result<()> {
                 fs_backend_choice: SnapshotFsBackendChoice::parse(&snapshot_fs_backend)?,
                 min_retain: snapshot_min_retain,
                 ignore_perms,
+                seed_from,
                 web_listen,
                 web_token: web_token
                     .filter(|v| !v.trim().is_empty())

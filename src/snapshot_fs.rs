@@ -124,6 +124,14 @@ pub trait SnapshotFsBackend: Send + Sync {
         len: u64,
     ) -> io::Result<()>;
 
+    /// Zero-copy whole-file clone (`FICLONERANGE` with `length=0` to EOF on real CoW FS).
+    fn clone_whole_file(&self, src: &File, dst: &File, file_size: u64) -> io::Result<()> {
+        if file_size == 0 {
+            return Ok(());
+        }
+        self.clone_file_range(src, 0, dst, 0, file_size)
+    }
+
     fn supports_reflink(&self) -> bool {
         true
     }
@@ -344,6 +352,13 @@ impl SnapshotFsBackend for BcachefsSnapshotBackend {
         bcachefs::clone_file_range(src, src_offset, dst, dst_offset, len)
     }
 
+    fn clone_whole_file(&self, src: &File, dst: &File, file_size: u64) -> io::Result<()> {
+        if file_size == 0 {
+            return Ok(());
+        }
+        bcachefs::clone_whole_file(src, dst)
+    }
+
     fn supports_bcachefs_subvol_diff(&self, _path: &Path) -> bool {
         self.caps.supports_subvol_diff
     }
@@ -466,6 +481,13 @@ impl SnapshotFsBackend for BtrfsSnapshotBackend {
         len: u64,
     ) -> io::Result<()> {
         bcachefs::clone_file_range(src, src_offset, dst, dst_offset, len)
+    }
+
+    fn clone_whole_file(&self, src: &File, dst: &File, file_size: u64) -> io::Result<()> {
+        if file_size == 0 {
+            return Ok(());
+        }
+        bcachefs::clone_whole_file(src, dst)
     }
 }
 
@@ -700,6 +722,10 @@ impl MockSnapshotFsBackend {
             let d = dst.join(entry.file_name());
             if ty.is_dir() {
                 Self::copy_tree_recursive(&s, &d)?;
+                if let Ok(meta) = fs::metadata(&s) {
+                    let mtime = filetime::FileTime::from_last_modification_time(&meta);
+                    let _ = filetime::set_file_mtime(&d, mtime);
+                }
             } else if ty.is_file() {
                 fs::copy(&s, &d)?;
                 if let Ok(meta) = fs::metadata(&s) {

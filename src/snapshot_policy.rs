@@ -175,6 +175,26 @@ pub fn compute_expires_at_ms(created_at_ms: i64, ttl_secs: f64) -> i64 {
     created_at_ms.saturating_add(ttl_ms)
 }
 
+/// Cold-start TTL anchoring: when the initial cold-start snapshot took longer
+/// than 10 seconds to build (e.g., first full hash of multi-TiB tree), anchor
+/// its expiration to `publish_ready_ms + ttl_secs` so it does not publish
+/// already expired.
+pub const COLD_START_ANCHOR_THRESHOLD_MS: i64 = 10_000;
+
+pub fn anchor_cold_start_expiry(
+    is_cold_start: bool,
+    created_at_ms: i64,
+    publish_ready_ms: i64,
+    ttl_secs: f64,
+) -> i64 {
+    if is_cold_start && publish_ready_ms.saturating_sub(created_at_ms) > COLD_START_ANCHOR_THRESHOLD_MS
+    {
+        compute_expires_at_ms(publish_ready_ms, ttl_secs)
+    } else {
+        compute_expires_at_ms(created_at_ms, ttl_secs)
+    }
+}
+
 /// Metadata summary of a published or locally sealed snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SnapshotSummary {
@@ -277,7 +297,29 @@ pub fn pick_next_snapshot(
             ))
         }),
     };
-    picked.cloned()
+    if let Some(found) = picked {
+        return Some(found.clone());
+    }
+
+    // Anti-starvation fallback: when no unexpired candidate exists (e.g., cold
+    // start or long initial transfer where the newest snapshot is kept alive on
+    // the publisher solely by `min_retain`), allow falling back to the single
+    // newest retained snapshot strictly newer than `local_latest_created_at_ms`.
+    remote_snapshots
+        .iter()
+        .filter(|s| {
+            !local_owned_ids.contains(&s.snapshot_id)
+                && !skip_ids.contains(&s.snapshot_id)
+                && s.created_at_ms > local_latest_created_at_ms
+        })
+        .max_by(|a, b| {
+            (a.created_at_ms, a.expires_at_ms, a.snapshot_id.as_str()).cmp(&(
+                b.created_at_ms,
+                b.expires_at_ms,
+                b.snapshot_id.as_str(),
+            ))
+        })
+        .cloned()
 }
 
 /// Select expired snapshot IDs eligible for garbage collection.
@@ -468,7 +510,7 @@ mod tests {
             mk_snap("s4", 4000, 20_000),  // dominated
             mk_snap("s5", 5000, 45_000),  // newer than s3, longest among >s3
             mk_snap("s6", 6000, 15_000),  // newest, shortest TTL
-            mk_snap("sexp", 7000, 9_000), // already expired
+            mk_snap("sexp", 5500, 9_000), // already expired older than s6
         ];
         let mut owned = HashSet::new();
         let mut skip = HashSet::new();
@@ -530,7 +572,7 @@ mod tests {
         owned.insert(p3b.snapshot_id);
         local_latest = p3b.created_at_ms;
 
-        // 4. Caught up: no unexpired snapshots newer than s6 (sexp is expired).
+        // 4. Caught up: no unexpired snapshots newer than s6 (sexp is expired & older than s6).
         let p4 = pick_next_snapshot(
             SnapshotPickPolicy::NewerLongestTtl,
             &snaps,
@@ -540,6 +582,56 @@ mod tests {
             &skip,
         );
         assert!(p4.is_none());
+    }
+
+    #[test]
+    fn picker_anti_starvation_fallback_and_cold_start_ttl_anchoring() {
+        let now = 100_000;
+        // All remote snapshots are nominally expired (e.g. kept alive by min_retain=1).
+        let snaps = vec![
+            mk_snap("old-exp", 10_000, 50_000),
+            mk_snap("newest-retained", 20_000, 60_000),
+        ];
+        let mut owned = HashSet::new();
+        let skip = HashSet::new();
+
+        // Cold start (local_latest=0): must NOT starve, picks newest retained snapshot.
+        let picked = pick_next_snapshot(
+            SnapshotPickPolicy::NewerLongestTtl,
+            &snaps,
+            &owned,
+            0,
+            now,
+            &skip,
+        )
+        .unwrap();
+        assert_eq!(picked.snapshot_id, "newest-retained");
+
+        // Once owned, does not re-pick older expired snapshots.
+        owned.insert(picked.snapshot_id);
+        let none_left = pick_next_snapshot(
+            SnapshotPickPolicy::NewerLongestTtl,
+            &snaps,
+            &owned,
+            picked.created_at_ms,
+            now,
+            &skip,
+        );
+        assert!(none_left.is_none());
+
+        // Cold-start TTL anchoring: build <= 10s keeps created_at; build > 10s anchors to publish_ready.
+        assert_eq!(
+            anchor_cold_start_expiry(true, 1_000, 5_000, 60.0),
+            61_000
+        );
+        assert_eq!(
+            anchor_cold_start_expiry(true, 1_000, 500_000, 60.0),
+            560_000
+        );
+        assert_eq!(
+            anchor_cold_start_expiry(false, 1_000, 500_000, 60.0),
+            61_000
+        );
     }
 
     #[test]
