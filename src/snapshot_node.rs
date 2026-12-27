@@ -18,7 +18,7 @@
 
 use crate::bcachefs::{
     self, EXTENT_DIFF_FLAG_COALESCE, EXTENT_DIFF_KIND_HOLE, SUBVOL_DIFF_CHANGE_DELETED,
-    SUBVOL_DIFF_FLAG_INCLUDE_DELETED,
+    SUBVOL_DIFF_CHANGE_META_CHANGED, SUBVOL_DIFF_FLAG_INCLUDE_DELETED,
 };
 use crate::secret::ShareKey;
 use crate::selective::SyncSelection;
@@ -1734,16 +1734,18 @@ fn serve_incremental_sync(
     let mut changed_dirs: BTreeMap<String, (u32, i64)> = BTreeMap::new();
     let mut changed_files: BTreeMap<String, (u64, u32, i64, bool)> = BTreeMap::new(); // (size, mode, mtime_ns, existed_in_base)
 
+    let mut skipped_meta_only = 0_u64;
     let mode_label = if use_bcachefs_diff {
         let dir = File::open(target_idx)
             .with_context(|| format!("open target snapshot index {}", target_idx.display()))?;
         match bcachefs::subvol_diff(&dir, 0, base.subvol_id, SUBVOL_DIFF_FLAG_INCLUDE_DELETED) {
             Ok(diff) => {
-                collect_bcachefs_subvol_diff_changes(
+                skipped_meta_only = collect_bcachefs_subvol_diff_changes(
                     &diff.entries,
                     target_idx,
                     base_idx,
                     selection,
+                    ignore_perms,
                     &mut removed_files,
                     &mut removed_dirs,
                     &mut changed_dirs,
@@ -1814,10 +1816,11 @@ fn serve_incremental_sync(
             inner.web_runtime.set_snapshot_state(ws.clone());
         }
         eprintln!(
-            "[rustsync-snap] {} identical to base {} ({}, {:.2}ms, 0 B sent)",
+            "[rustsync-snap] {} identical to base {} ({}, skipped_meta_only={}, {:.2}ms, 0 B sent)",
             target.snapshot_id,
             base.snapshot_id,
             mode_label,
+            skipped_meta_only,
             t0.elapsed().as_secs_f64() * 1000.0
         );
         return Ok(());
@@ -2052,7 +2055,7 @@ fn serve_incremental_sync(
     }
 
     eprintln!(
-        "[rustsync-snap] {} incremental sync from {} complete ({}, {:.1}ms, +{}f/+{}d/-{}f/-{}d, extent_diff={}, sent={} B)",
+        "[rustsync-snap] {} incremental sync from {} complete ({}, {:.1}ms, +{}f/+{}d/-{}f/-{}d, skipped_meta_only={}, extent_diff={}, sent={} B)",
         target.snapshot_id,
         base.snapshot_id,
         mode_label,
@@ -2061,6 +2064,7 @@ fn serve_incremental_sync(
         dirs_changed_cnt,
         files_removed_cnt,
         dirs_removed_cnt,
+        skipped_meta_only,
         extent_diff_used,
         bytes_sent,
     );
@@ -2073,12 +2077,14 @@ fn collect_bcachefs_subvol_diff_changes(
     target_idx: &Path,
     base_idx: &Path,
     selection: &SyncSelection,
+    ignore_perms: bool,
     removed_files: &mut HashSet<String>,
     removed_dirs: &mut HashSet<String>,
     changed_dirs: &mut BTreeMap<String, (u32, i64)>,
     changed_files: &mut BTreeMap<String, (u64, u32, i64, bool)>,
-) -> Result<()> {
+) -> Result<u64> {
     let target_dev = fs::symlink_metadata(target_idx)?.dev();
+    let mut skipped_meta_only = 0_u64;
 
     for e in entries {
         let rel = e.path.trim_matches('/').to_owned();
@@ -2110,18 +2116,32 @@ fn collect_bcachefs_subvol_diff_changes(
         if meta.dev() != target_dev || meta.file_type().is_symlink() {
             continue;
         }
+
+        // Pure META_CHANGED (no CREATED/MODIFIED/DELETED/RENAMED) is most often
+        // caused by `relatime` atime-only inode updates on read. Skip by default
+        // whenever all synced fields (type, ino, size, mtime_ns, and mode when
+        // !ignore_perms) match `S_base`.
+        let meta_only = e.change_mask == SUBVOL_DIFF_CHANGE_META_CHANGED;
+        let base_meta = base_idx.join(&rel).symlink_metadata().ok();
+
         if meta.is_dir() {
             let mode = meta.mode() & 0o7777;
             let mtime_ns = metadata_mtime_ns(&meta);
+            let existed_as_dir_in_base = base_meta.as_ref().is_some_and(|m| m.is_dir());
+            if meta_only {
+                if let Some(bm) = base_meta.as_ref().filter(|m| m.is_dir()) {
+                    let perms_same = ignore_perms || (bm.mode() & 0o7777) == mode;
+                    if perms_same && metadata_mtime_ns(bm) == mtime_ns {
+                        skipped_meta_only += 1;
+                        continue;
+                    }
+                }
+            }
             changed_dirs.insert(rel.clone(), (mode, mtime_ns));
 
             // Cross-`--subpath` `mv` boundary safeguard: if this directory did NOT
             // exist at this path in `S_base`, walk its subtree to include any files
             // moved in from outside `--subpath`.
-            let existed_as_dir_in_base = base_idx
-                .join(&rel)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir());
             if !existed_as_dir_in_base {
                 walk_new_subtree_into_changes(
                     target_idx,
@@ -2133,22 +2153,26 @@ fn collect_bcachefs_subvol_diff_changes(
                 );
             }
         } else if meta.is_file() {
-            let existed_in_base = base_idx
-                .join(&rel)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file());
-            changed_files.insert(
-                rel,
-                (
-                    meta.len(),
-                    meta.mode() & 0o7777,
-                    metadata_mtime_ns(&meta),
-                    existed_in_base,
-                ),
-            );
+            let mode = meta.mode() & 0o7777;
+            let mtime_ns = metadata_mtime_ns(&meta);
+            let existed_in_base = base_meta.as_ref().is_some_and(|m| m.is_file());
+            if meta_only {
+                if let Some(bm) = base_meta.as_ref().filter(|m| m.is_file()) {
+                    let perms_same = ignore_perms || (bm.mode() & 0o7777) == mode;
+                    if bm.ino() == meta.ino()
+                        && bm.len() == meta.len()
+                        && metadata_mtime_ns(bm) == mtime_ns
+                        && perms_same
+                    {
+                        skipped_meta_only += 1;
+                        continue;
+                    }
+                }
+            }
+            changed_files.insert(rel, (meta.len(), mode, mtime_ns, existed_in_base));
         }
     }
-    Ok(())
+    Ok(skipped_meta_only)
 }
 
 fn walk_new_subtree_into_changes(
@@ -5727,5 +5751,113 @@ mod tests {
         );
 
         handle.stop();
+    }
+
+    #[test]
+    fn subvol_diff_skips_atime_only_meta_changed_by_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let target = tmp.path().join("target");
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::create_dir_all(target.join("sub")).unwrap();
+
+        // Sync timestamps on `sub` so dir mtime_ns matches.
+        let base_sub_meta = fs::symlink_metadata(base.join("sub")).unwrap();
+        let base_sub_mtime = metadata_mtime_ns(&base_sub_meta);
+        set_path_mtime_ns(&target.join("sub"), base_sub_mtime);
+
+        // Same-inode file (simulates unchanged file across two bcachefs snapshots
+        // whose only change was an atime update -> SUBVOL_DIFF_CHANGE_META_CHANGED).
+        fs::write(base.join("sub/atime_only.txt"), b"hello-world").unwrap();
+        fs::hard_link(
+            base.join("sub/atime_only.txt"),
+            target.join("sub/atime_only.txt"),
+        )
+        .unwrap();
+
+        // File with genuine mode change (chmod) on a separate copy (different mode).
+        fs::write(base.join("sub/chmod_file.txt"), b"abc").unwrap();
+        fs::write(target.join("sub/chmod_file.txt"), b"abc").unwrap();
+        let mtime =
+            metadata_mtime_ns(&fs::symlink_metadata(base.join("sub/chmod_file.txt")).unwrap());
+        set_path_mtime_ns(&target.join("sub/chmod_file.txt"), mtime);
+        fs::set_permissions(
+            base.join("sub/chmod_file.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(
+            target.join("sub/chmod_file.txt"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // Real modified file (SUBVOL_DIFF_CHANGE_MODIFIED).
+        fs::write(base.join("sub/mod.txt"), b"v1").unwrap();
+        fs::hard_link(base.join("sub/mod.txt"), target.join("sub/mod.txt")).unwrap();
+
+        let mk_entry = |path: &str, mask: u32| bcachefs::SubvolDiffEntry {
+            inum: 1,
+            change_mask: mask,
+            d_type: 0,
+            bi_mode: 0,
+            bi_size: 0,
+            bi_mtime_ns: 0,
+            bi_version: 0,
+            bi_journal_seq: 0,
+            path: path.to_owned(),
+        };
+
+        let entries = vec![
+            mk_entry("sub", SUBVOL_DIFF_CHANGE_META_CHANGED),
+            mk_entry("sub/atime_only.txt", SUBVOL_DIFF_CHANGE_META_CHANGED),
+            mk_entry("sub/chmod_file.txt", SUBVOL_DIFF_CHANGE_META_CHANGED),
+            mk_entry("sub/mod.txt", crate::bcachefs::SUBVOL_DIFF_CHANGE_MODIFIED),
+        ];
+
+        // 1. ignore_perms = true: atime-only dir & file skipped, mod.txt kept.
+        let (mut rf, mut rd, mut cd, mut cf) = Default::default();
+        let skipped = collect_bcachefs_subvol_diff_changes(
+            &entries,
+            &target,
+            &base,
+            &SyncSelection::default(),
+            true,
+            &mut rf,
+            &mut rd,
+            &mut cd,
+            &mut cf,
+        )
+        .unwrap();
+        assert_eq!(skipped, 2, "expected dir + atime_only.txt skipped");
+        assert!(!cd.contains_key("sub"));
+        assert!(!cf.contains_key("sub/atime_only.txt"));
+        assert!(cf.contains_key("sub/mod.txt"));
+
+        // 2. ignore_perms = false with dir chmod -> dir NOT skipped!
+        fs::set_permissions(target.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        set_path_mtime_ns(&target.join("sub"), base_sub_mtime);
+        let (mut rf2, mut rd2, mut cd2, mut cf2) = Default::default();
+        let skipped2 = collect_bcachefs_subvol_diff_changes(
+            &entries,
+            &target,
+            &base,
+            &SyncSelection::default(),
+            false,
+            &mut rf2,
+            &mut rd2,
+            &mut cd2,
+            &mut cf2,
+        )
+        .unwrap();
+        assert_eq!(
+            skipped2, 1,
+            "only atime_only.txt should be skipped when dir mode changed"
+        );
+        assert!(cd2.contains_key("sub"));
+        assert!(!cf2.contains_key("sub/atime_only.txt"));
+        assert!(cf2.contains_key("sub/mod.txt"));
     }
 }
