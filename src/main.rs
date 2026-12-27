@@ -370,6 +370,13 @@ enum Command {
         #[arg(long)]
         web_token: Option<String>,
     },
+    /// Run unified multi-folder daemon hosting sync-server, sync-client,
+    /// snapshot-publisher, and snapshot-subscriber folders in a single process.
+    Daemon {
+        /// Path to TOML (or JSON) daemon configuration file.
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -802,6 +809,9 @@ fn main() -> Result<()> {
             let subscriber = SnapshotSubscriber::new(cfg)?;
             subscriber.run_forever()?;
         }
+        Command::Daemon { config } => {
+            rustsync::daemon::run_daemon_forever(config)?;
+        }
     }
     Ok(())
 }
@@ -969,7 +979,8 @@ fn run_remote(client: &mut RemoteClient, command: Command) -> Result<()> {
         | Command::ConnectUpstream { .. }
         | Command::TrackerServe { .. }
         | Command::PublishSnapshots { .. }
-        | Command::SubscribeSnapshots { .. } => {
+        | Command::SubscribeSnapshots { .. }
+        | Command::Daemon { .. } => {
             bail!("long-running listeners are managed locally; run this command without --server")
         }
     }

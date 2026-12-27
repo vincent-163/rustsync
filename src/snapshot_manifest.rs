@@ -1123,7 +1123,43 @@ impl SnapshotStore {
         ignore_perms: bool,
         backend: &dyn SnapshotFsBackend,
         resuming: bool,
+        on_progress: Option<&mut dyn FnMut(&ColdScanProgress)>,
+    ) -> Result<(SnapshotSummary, ManifestBuildStats)> {
+        self.build_cold_snapshot_with_stop(
+            snap_root,
+            subpath,
+            snapshot_id,
+            seq,
+            created_at_ms,
+            ttl_secs,
+            piece_size,
+            subvol_id,
+            selection,
+            ignore_perms,
+            backend,
+            resuming,
+            on_progress,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_cold_snapshot_with_stop(
+        &mut self,
+        snap_root: &Path,
+        subpath: Option<&Path>,
+        snapshot_id: &str,
+        seq: i64,
+        created_at_ms: i64,
+        ttl_secs: f64,
+        piece_size: u32,
+        subvol_id: u32,
+        selection: &SyncSelection,
+        ignore_perms: bool,
+        backend: &dyn SnapshotFsBackend,
+        resuming: bool,
         mut on_progress: Option<&mut dyn FnMut(&ColdScanProgress)>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(SnapshotSummary, ManifestBuildStats)> {
         let piece_size = validate_piece_size(piece_size)?;
         let index_root = resolve_index_root(snap_root, subpath);
@@ -1178,6 +1214,13 @@ impl SnapshotStore {
                 selection.allows_path(&rel)
             }
         }) {
+            if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                if !pending_dirs.is_empty() || !pending_files.is_empty() {
+                    let _ = self.flush_building_batch(piece_size, &mut pending_dirs, &mut pending_files);
+                }
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                bail!("cold-scan interrupted by stop signal (progress checkpointed)");
+            }
             let entry = entry.with_context(|| format!("walk snapshot {}", index_root.display()))?;
             if entry.depth() == 0 {
                 continue;

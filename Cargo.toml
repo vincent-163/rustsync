@@ -28,6 +28,7 @@ sha2 = "0.10"
 thiserror = "1.0"
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 tiny_http = "0.12"
+toml = "0.5"
 walkdir = "2.5"
 zstd = "0.13"
 

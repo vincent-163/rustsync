@@ -517,6 +517,37 @@ fn client_handshake_material_inner<S: Read + Write>(
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct SrpehInitialRequest {
+    pub share_id: Vec<u8>,
+    pub client_nonce: [u8; 16],
+    pub declared_share_type: Option<i64>,
+}
+
+pub fn read_initial_request<S: Read>(stream: &mut S) -> Result<SrpehInitialRequest> {
+    let mut magic = [0_u8; 6];
+    stream.read_exact(&mut magic)?;
+    if magic != SRPEH_MAGIC {
+        bail!("invalid SRPEH request magic");
+    }
+    let request = decode(&read_frame(stream)?)?;
+    let nonce_bytes = request.get(b"nonce")?.as_bytes()?;
+    let client_nonce: [u8; 16] = nonce_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid SRPEH nonce length"))?;
+    let share_id = request.get(b"share")?.as_bytes()?.to_vec();
+    let declared_share_type = request
+        .get(b"type")
+        .ok()
+        .map(|value| value.as_int())
+        .transpose()?;
+    Ok(SrpehInitialRequest {
+        share_id,
+        client_nonce,
+        declared_share_type,
+    })
+}
+
 pub fn server_handshake<S: Read + Write>(stream: &mut S, key: &ShareKey) -> Result<[u8; 40]> {
     Ok(server_handshake_material(stream, key)?.session_key)
 }
@@ -525,29 +556,23 @@ pub fn server_handshake_material<S: Read + Write>(
     stream: &mut S,
     key: &ShareKey,
 ) -> Result<HandshakeMaterial> {
-    let mut magic = [0_u8; 6];
-    stream.read_exact(&mut magic)?;
-    if magic != SRPEH_MAGIC {
-        bail!("invalid SRPEH request magic");
-    }
-    let request = decode(&read_frame(stream)?)?;
-    let nonce = request.get(b"nonce")?.as_bytes()?;
-    if nonce.len() != 16 {
-        bail!("invalid SRPEH nonce length");
-    }
-    let username = request.get(b"share")?.as_bytes()?.to_vec();
-    if username != key.share_id() {
+    let initial = read_initial_request(stream)?;
+    server_handshake_material_with_request(stream, key, &initial)
+}
+
+pub fn server_handshake_material_with_request<S: Read + Write>(
+    stream: &mut S,
+    key: &ShareKey,
+    initial: &SrpehInitialRequest,
+) -> Result<HandshakeMaterial> {
+    if initial.share_id != key.share_id() {
         bail!("SRPEH share ID mismatch");
     }
     // A peer declares `type=4` when it holds only the encrypted key; such a
     // peer authenticates with the 20-byte access key rather than the 36-byte
     // read-only body. Ignoring the field fails every encrypted-only handshake
     // with a client proof mismatch.
-    let declared_share_type = request
-        .get(b"type")
-        .ok()
-        .map(|value| value.as_int())
-        .transpose()?;
+    let declared_share_type = initial.declared_share_type;
     // The *responder's* own role also selects the password, because the dialer
     // derives it from the type we announce below: an encrypted-only server
     // authenticates with the 20-byte access key even against a `D`/`E` dialer
@@ -556,7 +581,7 @@ pub fn server_handshake_material<S: Read + Write>(
     let responder_share_type = key.srpeh_share_type();
     let password = key.tls_psk_for_share_type(declared_share_type.or(responder_share_type))?;
     let salt = random_16();
-    let server = SrpServer::new(&username, &password, &salt)?;
+    let server = SrpServer::new(&initial.share_id, &password, &salt)?;
     let mut response_fields = vec![
         (b"pub".to_vec(), Value::bytes(server.public().to_vec())),
         (b"salt".to_vec(), Value::bytes(salt.to_vec())),
@@ -579,14 +604,9 @@ pub fn server_handshake_material<S: Read + Write>(
         (b"resp".to_vec(), Value::bytes(server_proof.to_vec())),
     ]);
     write_frame(stream, &encode(&final_response))?;
-    let client_nonce: [u8; 16] = request
-        .get(b"nonce")?
-        .as_bytes()?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid SRPEH client nonce length"))?;
     Ok(HandshakeMaterial {
         session_key: derived,
-        client_nonce,
+        client_nonce: initial.client_nonce,
         server_nonce,
         peer_share_type: declared_share_type,
     })

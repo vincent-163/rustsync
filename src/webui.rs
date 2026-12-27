@@ -10,6 +10,10 @@
 //!   `.sync/webui-selection.json` with instant hot-reload into `SyncNode`.
 
 use crate::bcachefs::{self, FsCapabilities};
+use crate::daemon::{
+    DaemonManager, DaemonSummaryJson, FolderConfig, FolderSummaryJson, FoldersListResponse,
+};
+use crate::operations::{generate_key, GenerateKeyRequest};
 use crate::selective::{
     CheckTriState, SelectionExplanation, SelectionReason, SyncSelection, WebSelectionConfig,
     WebSelectionRule,
@@ -918,6 +922,123 @@ impl WebRuntimeState {
         }
         s
     }
+
+    pub fn config_snapshot(&self) -> WebNodeConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn phase_snapshot(&self) -> String {
+        self.phase.read().unwrap().clone()
+    }
+
+    pub fn peers_connected_count(&self) -> usize {
+        self.peers
+            .read()
+            .map(|map| {
+                map.values()
+                    .filter(|p| matches!(p.state.as_str(), "connected" | "syncing" | "idle"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn is_scan_active(&self) -> bool {
+        self.scan.read().map(|s| s.active).unwrap_or(false)
+    }
+
+    pub fn quick_root_stats(&self) -> (u64, u64, u64) {
+        let db_path = self.db_path();
+        if !db_path.exists() {
+            return (0, 0, 0);
+        }
+        open_readonly_connection(&db_path)
+            .ok()
+            .map(|conn| {
+                let s = query_dir_stats(&conn, "");
+                (s.file_count, s.dir_count, s.total_size)
+            })
+            .unwrap_or((0, 0, 0))
+    }
+}
+
+#[derive(Clone)]
+enum WebUiBackend {
+    Single(Arc<WebRuntimeState>),
+    Daemon(Arc<DaemonManager>),
+}
+
+impl WebUiBackend {
+    fn resolve_runtime(
+        &self,
+        folder_id: Option<&str>,
+    ) -> std::result::Result<(String, Arc<WebRuntimeState>), Response<std::io::Cursor<Vec<u8>>>>
+    {
+        match self {
+            Self::Single(rt) => Ok(("default".to_owned(), Arc::clone(rt))),
+            Self::Daemon(mgr) => mgr.resolve_runtime(folder_id).ok_or_else(|| {
+                if let Some(id) = folder_id.filter(|s| !s.trim().is_empty()) {
+                    json_error(404, "folder_not_found", &format!("folder '{id}' not found"))
+                } else {
+                    json_error(404, "no_folders", "no folders configured in daemon")
+                }
+            }),
+        }
+    }
+
+    fn list_folders(&self) -> FoldersListResponse {
+        match self {
+            Self::Daemon(mgr) => mgr.list_folders(),
+            Self::Single(rt) => {
+                let cfg = rt.config_snapshot();
+                let (file_count, dir_count, total_size, snapshot_count, latest_snapshot, subpath) =
+                    if let Some(snap) = rt.snapshot_state() {
+                        let latest = snap.snapshots.first();
+                        (
+                            latest.map_or(0, |s| s.file_count),
+                            latest.map_or(0, |s| s.dir_count),
+                            latest.map_or(0, |s| s.total_bytes),
+                            snap.snapshots.len(),
+                            snap.local_latest_id.clone(),
+                            snap.subpath.clone(),
+                        )
+                    } else {
+                        let st = rt.quick_root_stats();
+                        (st.0, st.1, st.2, 0, None, None)
+                    };
+                FoldersListResponse {
+                    daemon: DaemonSummaryJson {
+                        daemon_mode: false,
+                        device_name: cfg.device_name.clone(),
+                        listen: Some(cfg.endpoint.clone()),
+                        listen_actual: Some(cfg.endpoint.clone()),
+                        config_path: None,
+                        default_folder_id: Some("default".to_owned()),
+                    },
+                    folders: vec![FolderSummaryJson {
+                        id: "default".to_owned(),
+                        label: cfg.device_name.clone(),
+                        mode: cfg.role.clone(),
+                        enabled: true,
+                        running: true,
+                        last_error: None,
+                        root: cfg.root.clone(),
+                        subpath,
+                        share_id: cfg.share_id.clone(),
+                        role: cfg.role.clone(),
+                        endpoint: cfg.endpoint.clone(),
+                        phase: rt.phase_snapshot(),
+                        file_count,
+                        dir_count,
+                        total_size,
+                        snapshot_count,
+                        latest_snapshot,
+                        peers_connected: rt.peers_connected_count(),
+                        scan_active: rt.is_scan_active(),
+                    }],
+                }
+            }
+        }
+    }
 }
 
 /// Mask a share key so the WebUI displays key type + prefix/suffix without
@@ -933,7 +1054,7 @@ pub fn mask_share_key(raw_key: &str) -> String {
 /// Embedded HTTP server serving the WebUI SPA and JSON REST API.
 pub struct SyncWebUiServer {
     http: Arc<HttpServer>,
-    runtime: Arc<WebRuntimeState>,
+    backend: WebUiBackend,
     token: Option<String>,
 }
 
@@ -943,6 +1064,18 @@ impl SyncWebUiServer {
         runtime: Arc<WebRuntimeState>,
         token: Option<String>,
     ) -> Result<Self> {
+        Self::bind_backend(listen, WebUiBackend::Single(runtime), token)
+    }
+
+    pub fn bind_daemon(
+        listen: &str,
+        manager: Arc<DaemonManager>,
+        token: Option<String>,
+    ) -> Result<Self> {
+        Self::bind_backend(listen, WebUiBackend::Daemon(manager), token)
+    }
+
+    fn bind_backend(listen: &str, backend: WebUiBackend, token: Option<String>) -> Result<Self> {
         let http = HttpServer::http(listen)
             .map_err(|err| anyhow::anyhow!("bind webui listener on {listen}: {err}"))?;
         let token = token
@@ -950,7 +1083,7 @@ impl SyncWebUiServer {
             .filter(|t| !t.is_empty());
         Ok(Self {
             http: Arc::new(http),
-            runtime,
+            backend,
             token,
         })
     }
@@ -967,16 +1100,20 @@ impl SyncWebUiServer {
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "unknown".to_owned());
+        let mode_label = match self.backend {
+            WebUiBackend::Single(_) => "single",
+            WebUiBackend::Daemon(_) => "daemon",
+        };
         eprintln!(
-            "[rustsync] WebUI listening on http://{addr_str}/ (auth={})",
+            "[rustsync] WebUI listening on http://{addr_str}/ (mode={mode_label}, auth={})",
             if self.token.is_some() { "token" } else { "open-wg" }
         );
         thread::spawn(move || {
             for request in self.http.incoming_requests() {
-                let runtime = Arc::clone(&self.runtime);
+                let backend = self.backend.clone();
                 let token = self.token.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle_http_request(request, &runtime, token.as_deref()) {
+                    if let Err(err) = handle_http_request(request, &backend, token.as_deref()) {
                         eprintln!("[rustsync] webui request error: {err:#}");
                     }
                 });
@@ -987,7 +1124,7 @@ impl SyncWebUiServer {
 
 fn handle_http_request(
     mut request: Request,
-    runtime: &WebRuntimeState,
+    backend: &WebUiBackend,
     expected_token: Option<&str>,
 ) -> Result<()> {
     let method = request.method().clone();
@@ -1041,7 +1178,9 @@ fn handle_http_request(
         }
     }
 
-    let response = match (method, path.as_str()) {
+    let folder_param = query.get("folder").map(String::as_str);
+
+    let response = match (method.clone(), path.as_str()) {
         (Method::Get, "/api/v1/auth/check") => {
             let has_cookie = expected_token
                 .is_some_and(|tok| request_has_valid_cookie(&request, tok));
@@ -1050,22 +1189,187 @@ fn handle_http_request(
                 "authenticated": true,
                 "auth_required": expected_token.is_some(),
                 "has_cookie": has_cookie,
+                "daemon_mode": matches!(backend, WebUiBackend::Daemon(_)),
             }))
         }
-        (Method::Get, "/api/v1/status") => handle_status(runtime),
-        (Method::Get, "/api/v1/snapshots") => handle_snapshots(runtime),
-        (Method::Get, "/api/v1/tree") => handle_tree(runtime, &query),
-        (Method::Get, "/api/v1/entry") => handle_entry(runtime, &query),
-        (Method::Get, "/api/v1/peers") => handle_peers(runtime),
-        (Method::Get, "/api/v1/selection") => handle_get_selection(runtime),
-        (Method::Put, "/api/v1/selection") => handle_put_selection(runtime, &mut request),
-        (Method::Get, "/api/v1/selection/test") => handle_selection_test(runtime, &query),
-        (Method::Get, "/api/v1/stignore") => handle_get_stignore(runtime),
-        (Method::Put, "/api/v1/stignore") => handle_put_stignore(runtime, &mut request),
-        _ => json_error(404, "not_found", "endpoint not found"),
+        (Method::Get, "/api/v1/folders") => json_ok(&backend.list_folders()),
+        (Method::Post, "/api/v1/folders") => handle_add_folder(backend, &mut request),
+        (Method::Post, "/api/v1/keys/generate") => handle_generate_key(&mut request),
+        (Method::Get, "/api/v1/status") => match backend.resolve_runtime(folder_param) {
+            Ok((fid, rt)) => handle_status(&rt, Some(&fid)),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/snapshots") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_snapshots(&rt),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/tree") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_tree(&rt, &query),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/entry") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_entry(&rt, &query),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/peers") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_peers(&rt),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/selection") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_get_selection(&rt),
+            Err(resp) => resp,
+        },
+        (Method::Put, "/api/v1/selection") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_put_selection(&rt, &mut request),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/selection/test") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_selection_test(&rt, &query),
+            Err(resp) => resp,
+        },
+        (Method::Get, "/api/v1/stignore") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_get_stignore(&rt),
+            Err(resp) => resp,
+        },
+        (Method::Put, "/api/v1/stignore") => match backend.resolve_runtime(folder_param) {
+            Ok((_, rt)) => handle_put_stignore(&rt, &mut request),
+            Err(resp) => resp,
+        },
+        _ => {
+            if let Some(rest) = path.strip_prefix("/api/v1/folders/") {
+                handle_folder_item_route(backend, method, rest, &mut request)
+            } else {
+                json_error(404, "not_found", "endpoint not found")
+            }
+        }
     };
     request.respond(response)?;
     Ok(())
+}
+
+fn handle_add_folder(
+    backend: &WebUiBackend,
+    request: &mut Request,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let WebUiBackend::Daemon(mgr) = backend else {
+        return json_error(
+            400,
+            "not_daemon_mode",
+            "folder management requires `rustsync daemon --config ...`",
+        );
+    };
+    let folder_cfg: FolderConfig = match read_json_body(request) {
+        Ok(b) => b,
+        Err(msg) => return json_error(400, "bad_request", &msg),
+    };
+    match mgr.add_folder(folder_cfg) {
+        Ok(summary) => json_ok(&serde_json::json!({ "ok": true, "folder": summary })),
+        Err(err) => json_error(400, "invalid_folder", &format!("{err:#}")),
+    }
+}
+
+fn handle_folder_item_route(
+    backend: &WebUiBackend,
+    method: Method,
+    rest: &str,
+    request: &mut Request,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let WebUiBackend::Daemon(mgr) = backend else {
+        return json_error(
+            400,
+            "not_daemon_mode",
+            "folder management requires `rustsync daemon --config ...`",
+        );
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    match (method, parts.as_slice()) {
+        (Method::Get, [raw_id]) => {
+            let id = percent_decode(raw_id);
+            match mgr.get_folder_config_sanitized(&id) {
+                Some(cfg) => json_ok(&serde_json::json!({ "ok": true, "folder": cfg })),
+                None => json_error(404, "folder_not_found", &format!("folder '{id}' not found")),
+            }
+        }
+        (Method::Put, [raw_id]) => {
+            let id = percent_decode(raw_id);
+            let folder_cfg: FolderConfig = match read_json_body(request) {
+                Ok(b) => b,
+                Err(msg) => return json_error(400, "bad_request", &msg),
+            };
+            match mgr.update_folder(&id, folder_cfg) {
+                Ok(summary) => json_ok(&serde_json::json!({ "ok": true, "folder": summary })),
+                Err(err) => json_error(400, "update_failed", &format!("{err:#}")),
+            }
+        }
+        (Method::Delete, [raw_id]) => {
+            let id = percent_decode(raw_id);
+            match mgr.delete_folder(&id) {
+                Ok(()) => json_ok(&serde_json::json!({
+                    "ok": true,
+                    "deleted": id,
+                    "disk_data_preserved": true
+                })),
+                Err(err) => json_error(400, "delete_failed", &format!("{err:#}")),
+            }
+        }
+        (Method::Post, [raw_id, "start"]) => {
+            let id = percent_decode(raw_id);
+            match mgr.start_folder(&id) {
+                Ok(summary) => json_ok(&serde_json::json!({ "ok": true, "folder": summary })),
+                Err(err) => json_error(400, "start_failed", &format!("{err:#}")),
+            }
+        }
+        (Method::Post, [raw_id, "stop"]) => {
+            let id = percent_decode(raw_id);
+            match mgr.stop_folder(&id) {
+                Ok(summary) => json_ok(&serde_json::json!({ "ok": true, "folder": summary })),
+                Err(err) => json_error(400, "stop_failed", &format!("{err:#}")),
+            }
+        }
+        _ => json_error(404, "not_found", "endpoint not found"),
+    }
+}
+
+fn handle_generate_key(request: &mut Request) -> Response<std::io::Cursor<Vec<u8>>> {
+    #[derive(Deserialize, Default)]
+    struct GenReq {
+        #[serde(default = "default_gen_rw")]
+        read_write: bool,
+        #[serde(default)]
+        key_family: Option<String>,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        derive: Option<String>,
+    }
+    fn default_gen_rw() -> bool {
+        true
+    }
+    let body: GenReq = match read_json_body(request) {
+        Ok(b) => b,
+        Err(_) => GenReq::default(),
+    };
+    let req = GenerateKeyRequest {
+        read_write: body.read_write,
+        key_family: body.key_family,
+        from: body.from,
+        derive: body.derive,
+    };
+    match generate_key(req) {
+        Ok(resp) => {
+            let share_id = crate::secret::ShareKey::parse(&resp.key)
+                .map(|k| hex::encode(k.share_id()))
+                .unwrap_or_default();
+            json_ok(&serde_json::json!({
+                "ok": true,
+                "key": resp.key,
+                "read_only_key": resp.derived_keys.read_only,
+                "key_type": resp.key_type,
+                "share_id": share_id,
+            }))
+        }
+        Err(err) => json_error(400, "key_gen_failed", &format!("{err:#}")),
+    }
 }
 
 fn build_auth_cookie(token: &str) -> String {
@@ -1216,7 +1520,10 @@ fn db_disk_sizes(db_path: &Path) -> (u64, u64, u64) {
     (main, wal, shm)
 }
 
-fn handle_status(runtime: &WebRuntimeState) -> Response<std::io::Cursor<Vec<u8>>> {
+fn handle_status(
+    runtime: &WebRuntimeState,
+    folder_id: Option<&str>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
     let cfg = runtime.config.read().unwrap().clone();
     let phase = runtime.phase.read().unwrap().clone();
     let watch = runtime.watch.read().unwrap().clone();
@@ -1225,13 +1532,31 @@ fn handle_status(runtime: &WebRuntimeState) -> Response<std::io::Cursor<Vec<u8>>
     let local_root_hash = runtime.local_root_hash.read().unwrap().clone();
     let last_sync_raw = runtime.last_sync_at.load(Ordering::Relaxed);
     let last_sync_at = (last_sync_raw > 0).then_some(last_sync_raw);
+    let snapshot_mode = runtime.snapshot_state();
 
-    let db_path = runtime.db_path();
+    let db_path = if let Some(ref snap) = snapshot_mode {
+        if snap.role == "publisher" {
+            PathBuf::from(&snap.snapshot_dir).join(".rustsync-snapshots.db")
+        } else {
+            PathBuf::from(&snap.root).join(".rustsync-snapshots.db")
+        }
+    } else {
+        runtime.db_path()
+    };
     let (db_bytes, wal_bytes, shm_bytes) = db_disk_sizes(&db_path);
-    let root_stats = open_readonly_connection(&db_path)
+    let mut root_stats = open_readonly_connection(&db_path)
         .ok()
         .map(|conn| query_dir_stats(&conn, ""))
         .unwrap_or_default();
+    if root_stats.file_count == 0 {
+        if let Some(ref snap) = snapshot_mode {
+            if let Some(latest) = snap.snapshots.first() {
+                root_stats.file_count = latest.file_count;
+                root_stats.dir_count = latest.dir_count;
+                root_stats.total_size = latest.total_bytes;
+            }
+        }
+    }
 
     let (peers_total, peers_connected) = runtime
         .peers
@@ -1252,9 +1577,9 @@ fn handle_status(runtime: &WebRuntimeState) -> Response<std::io::Cursor<Vec<u8>>
     let sel_rules = runtime.web_selection_snapshot().rules.len();
     let stignore_rules = runtime.current_selection().ignore_rule_count();
     let now = now_unix();
-    let snapshot_mode = runtime.snapshot_state();
 
     json_ok(&serde_json::json!({
+        "folder_id": folder_id,
         "now": now,
         "uptime_secs": now.saturating_sub(cfg.started_at),
         "phase": phase,

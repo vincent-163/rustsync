@@ -4,6 +4,7 @@ pub mod bcachefs;
 pub mod bencode;
 pub mod caller_error;
 pub mod client;
+pub mod daemon;
 pub mod discovery;
 pub mod encrypted;
 pub mod encrypted_folder;

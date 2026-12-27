@@ -355,9 +355,31 @@ impl PublisherInner {
     }
 }
 
+/// Shareable connection dispatcher for `SnapshotPublisher`, used by the
+/// unified daemon `SharedListener` to dispatch pre-handshaked TLS-PSK
+/// connections without binding a separate per-folder TCP port.
+#[derive(Clone)]
+pub struct SnapshotPublisherDispatcher {
+    inner: Arc<PublisherInner>,
+}
+
+impl SnapshotPublisherDispatcher {
+    pub fn handle_tls_connection(
+        &self,
+        tls: SslStream<TcpStream>,
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        handle_publisher_tls_client(Arc::clone(&self.inner), tls, peer_addr)
+    }
+
+    pub fn web_runtime(&self) -> Arc<WebRuntimeState> {
+        Arc::clone(&self.inner.web_runtime)
+    }
+}
+
 pub struct SnapshotPublisher {
     inner: Arc<PublisherInner>,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     local_addr: SocketAddr,
     webui_addr: Option<SocketAddr>,
 }
@@ -368,12 +390,35 @@ impl SnapshotPublisher {
         Self::start_with_backend(cfg, backend)
     }
 
+    /// Construct publisher in unified daemon mode, optionally delegating TCP
+    /// listening to a shared `SharedListener` and WebUI hosting to the daemon.
+    pub fn start_managed(
+        cfg: PublisherConfig,
+        external_listener: bool,
+        external_webui: bool,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let backend = detect_snapshot_backend(cfg.fs_backend_choice, &cfg.root)?;
+        Self::start_managed_with_backend(cfg, backend, external_listener, external_webui, stop)
+    }
+
     /// Construct publisher with an explicit backend (used by tests to inject
     /// `MockSnapshotFsBackend` without weakening production `auto` validation).
     #[doc(hidden)]
     pub fn start_with_backend(
+        cfg: PublisherConfig,
+        backend: Arc<dyn SnapshotFsBackend>,
+    ) -> Result<Self> {
+        Self::start_managed_with_backend(cfg, backend, false, false, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[doc(hidden)]
+    pub fn start_managed_with_backend(
         mut cfg: PublisherConfig,
         backend: Arc<dyn SnapshotFsBackend>,
+        external_listener: bool,
+        external_webui: bool,
+        stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         cfg.schedule.validate()?;
         cfg.piece_size = validate_piece_size(cfg.piece_size)?;
@@ -447,9 +492,18 @@ impl SnapshotPublisher {
             let _ = store.clear_building_tables();
         }
 
-        let listener = TcpListener::bind(&cfg.listen)
-            .with_context(|| format!("bind snapshot publisher on {}", cfg.listen))?;
-        let local_addr = listener.local_addr()?;
+        let (listener, local_addr) = if external_listener {
+            let parsed = cfg
+                .listen
+                .parse::<SocketAddr>()
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+            (None, parsed)
+        } else {
+            let l = TcpListener::bind(&cfg.listen)
+                .with_context(|| format!("bind snapshot publisher on {}", cfg.listen))?;
+            let addr = l.local_addr()?;
+            (Some(l), addr)
+        };
 
         let caps = if backend.is_bcachefs() {
             bcachefs::detect_fs_capabilities(&cfg.root)
@@ -500,14 +554,16 @@ impl SnapshotPublisher {
         web_runtime.set_phase("idle");
 
         let mut webui_addr = None;
-        if let Some(listen_addr) = &cfg.web_listen {
-            let server = SyncWebUiServer::bind(
-                listen_addr,
-                Arc::clone(&web_runtime),
-                cfg.web_token.clone(),
-            )?;
-            webui_addr = Some(server.local_addr()?);
-            server.spawn();
+        if !external_webui {
+            if let Some(listen_addr) = &cfg.web_listen {
+                let server = SyncWebUiServer::bind(
+                    listen_addr,
+                    Arc::clone(&web_runtime),
+                    cfg.web_token.clone(),
+                )?;
+                webui_addr = Some(server.local_addr()?);
+                server.spawn();
+            }
         }
 
         let init_ws = SnapshotWebState {
@@ -540,7 +596,7 @@ impl SnapshotPublisher {
             pending_resume_building: Mutex::new(resume_candidate),
             leases: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(1),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
             web_runtime,
             web_state: RwLock::new(init_ws),
         });
@@ -552,6 +608,20 @@ impl SnapshotPublisher {
             local_addr,
             webui_addr,
         })
+    }
+
+    pub fn web_runtime(&self) -> Arc<WebRuntimeState> {
+        Arc::clone(&self.inner.web_runtime)
+    }
+
+    pub fn dispatcher(&self) -> SnapshotPublisherDispatcher {
+        SnapshotPublisherDispatcher {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn share_key(&self) -> &ShareKey {
+        &self.inner.cfg.key
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -679,7 +749,7 @@ impl Drop for PublisherHandle {
     }
 }
 
-fn run_publisher_loops(inner: Arc<PublisherInner>, listener: TcpListener) -> Result<()> {
+fn run_publisher_loops(inner: Arc<PublisherInner>, listener: Option<TcpListener>) -> Result<()> {
     // Spawn publish & GC threads BEFORE accept loop so subscribers can connect
     // and inspect status/WebUI even during a multi-hour initial cold scan!
     let pub_inner = Arc::clone(&inner);
@@ -703,6 +773,9 @@ fn run_publisher_loops(inner: Arc<PublisherInner>, listener: TcpListener) -> Res
                         stats.used_bcachefs_subvol_diff,
                         stats.resumed_files
                     );
+                }
+                Err(err) if pub_inner.stop.load(Ordering::Relaxed) => {
+                    eprintln!("[rustsync-snap] initial publish paused on stop: {err}");
                 }
                 Err(err) => {
                     eprintln!("[rustsync-snap] initial publish failed: {err:#}");
@@ -740,6 +813,9 @@ fn run_publisher_loops(inner: Arc<PublisherInner>, listener: TcpListener) -> Res
                         stats.dirty_buckets
                     );
                 }
+                Err(err) if pub_inner.stop.load(Ordering::Relaxed) => {
+                    eprintln!("[rustsync-snap] publish paused on stop: {err}");
+                }
                 Err(err) => {
                     eprintln!("[rustsync-snap] publish error: {err:#}");
                     pub_inner.web_runtime.push_event(
@@ -774,27 +850,34 @@ fn run_publisher_loops(inner: Arc<PublisherInner>, listener: TcpListener) -> Res
         }
     });
 
-    // 4. TLS-PSK accept loop.
-    let _ = listener.set_nonblocking(true);
+    // 4. TLS-PSK accept loop (when owning a dedicated listener; in shared-port
+    // daemon mode `SharedListener` dispatches connections directly).
     let mut client_threads = Vec::new();
-    while !inner.stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, peer_addr)) => {
-                let _ = stream.set_nonblocking(false);
-                let conn_inner = Arc::clone(&inner);
-                client_threads.push(thread::spawn(move || {
-                    if let Err(err) = handle_publisher_client(conn_inner, stream, peer_addr) {
-                        eprintln!("[rustsync-snap] peer {peer_addr} ended: {err}");
-                    }
-                }));
+    if let Some(listener) = listener {
+        let _ = listener.set_nonblocking(true);
+        while !inner.stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, peer_addr)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let conn_inner = Arc::clone(&inner);
+                    client_threads.push(thread::spawn(move || {
+                        if let Err(err) = handle_publisher_client(conn_inner, stream, peer_addr) {
+                            eprintln!("[rustsync-snap] peer {peer_addr} ended: {err}");
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    eprintln!("[rustsync-snap] accept error: {err}");
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => {
-                eprintln!("[rustsync-snap] accept error: {err}");
-                thread::sleep(Duration::from_millis(100));
-            }
+        }
+    } else {
+        while !inner.stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -860,7 +943,7 @@ fn publish_snapshot_inner(
                     inner.web_runtime.set_snapshot_state(ws.clone());
                 }
             };
-            store.build_cold_snapshot(
+            store.build_cold_snapshot_with_stop(
                 &snap_path,
                 inner.subpath.as_deref(),
                 &snapshot_id,
@@ -874,6 +957,7 @@ fn publish_snapshot_inner(
                 inner.backend.as_ref(),
                 true,
                 Some(&mut on_prog),
+                Some(&inner.stop),
             )
         };
         return finalize_published_snapshot(inner, snap_path, res);
@@ -950,7 +1034,7 @@ fn publish_snapshot_inner(
                     inner.web_runtime.set_snapshot_state(ws.clone());
                 }
             };
-            store.build_cold_snapshot(
+            store.build_cold_snapshot_with_stop(
                 &snap_path,
                 inner.subpath.as_deref(),
                 &snapshot_id,
@@ -964,6 +1048,7 @@ fn publish_snapshot_inner(
                 inner.backend.as_ref(),
                 false,
                 Some(&mut on_prog),
+                Some(&inner.stop),
             )
         }
     };
@@ -979,8 +1064,15 @@ fn finalize_published_snapshot(
     let (summary, stats) = match build_res {
         Ok(res) => res,
         Err(err) => {
-            let _ = inner.backend.destroy_snapshot(&snap_path);
-            let _ = inner.store.lock().unwrap().clear_building_tables();
+            if !inner.stop.load(Ordering::Relaxed) {
+                let _ = inner.backend.destroy_snapshot(&snap_path);
+                let _ = inner.store.lock().unwrap().clear_building_tables();
+            } else {
+                eprintln!(
+                    "[rustsync-snap] preserving in-progress cold-scan snapshot at {} for next resume",
+                    snap_path.display()
+                );
+            }
             inner.web_runtime.set_phase("idle");
             if let Ok(mut ws) = inner.web_state.write() {
                 ws.active_op = None;
@@ -1111,8 +1203,19 @@ fn handle_publisher_client(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
-    let mut tls = accept_psk(stream, &inner.cfg.key)
+    let tls = accept_psk(stream, &inner.cfg.key)
         .with_context(|| format!("TLS-PSK handshake failed from {peer_addr}"))?;
+    handle_publisher_tls_client(inner, tls, peer_addr)
+}
+
+fn handle_publisher_tls_client(
+    inner: Arc<PublisherInner>,
+    mut tls: SslStream<TcpStream>,
+    peer_addr: SocketAddr,
+) -> Result<()> {
+    let _ = tls.get_ref().set_nodelay(true);
+    let _ = tls.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(120)));
 
     let hello = match read_frame_blocking(&mut tls)? {
         SnapshotFrame::Control(SnapshotControlMsg::Hello {
@@ -1525,10 +1628,29 @@ impl SnapshotSubscriber {
         Self::new_with_backend(cfg, backend)
     }
 
+    pub fn new_managed(
+        cfg: SubscriberConfig,
+        external_webui: bool,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let backend = detect_snapshot_backend(cfg.fs_backend_choice, &cfg.target)?;
+        Self::new_managed_with_backend(cfg, backend, external_webui, stop)
+    }
+
     #[doc(hidden)]
     pub fn new_with_backend(
         cfg: SubscriberConfig,
         backend: Arc<dyn SnapshotFsBackend>,
+    ) -> Result<Self> {
+        Self::new_managed_with_backend(cfg, backend, false, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[doc(hidden)]
+    pub fn new_managed_with_backend(
+        cfg: SubscriberConfig,
+        backend: Arc<dyn SnapshotFsBackend>,
+        external_webui: bool,
+        stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         backend.validate_subscriber_root(&cfg.target)?;
         fs::create_dir_all(&cfg.target)
@@ -1626,14 +1748,16 @@ impl SnapshotSubscriber {
         web_runtime.set_phase("connecting");
 
         let mut webui_addr = None;
-        if let Some(listen_addr) = &cfg.web_listen {
-            let server = SyncWebUiServer::bind(
-                listen_addr,
-                Arc::clone(&web_runtime),
-                cfg.web_token.clone(),
-            )?;
-            webui_addr = Some(server.local_addr()?);
-            server.spawn();
+        if !external_webui {
+            if let Some(listen_addr) = &cfg.web_listen {
+                let server = SyncWebUiServer::bind(
+                    listen_addr,
+                    Arc::clone(&web_runtime),
+                    cfg.web_token.clone(),
+                )?;
+                webui_addr = Some(server.local_addr()?);
+                server.spawn();
+            }
         }
 
         let init_ws = SnapshotWebState {
@@ -1664,13 +1788,17 @@ impl SnapshotSubscriber {
             store: Mutex::new(store),
             owned: RwLock::new(owned),
             local_latest: RwLock::new(latest_summary),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
             web_runtime,
             web_state: RwLock::new(init_ws),
         });
         inner.sync_web_state(None);
 
         Ok(Self { inner, webui_addr })
+    }
+
+    pub fn web_runtime(&self) -> Arc<WebRuntimeState> {
+        Arc::clone(&self.inner.web_runtime)
     }
 
     pub fn webui_addr(&self) -> Option<SocketAddr> {

@@ -7,6 +7,7 @@ use openssl::ssl::{
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
 
 pub const LEGACY_PSK_CIPHERS: &str = "DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384";
 
@@ -27,6 +28,52 @@ pub fn accept_psk_material(
             anyhow::anyhow!("TLS-PSK handshake would block")
         }
     })
+}
+
+/// Accept a TLS-PSK connection on a shared multi-folder listener by dynamically
+/// resolving the PSK for the client-advertised PSK identity. Returns the
+/// completed TLS stream along with the matched identity bytes.
+pub fn accept_psk_multi<F>(
+    stream: TcpStream,
+    lookup: F,
+) -> Result<(SslStream<TcpStream>, Vec<u8>)>
+where
+    F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+{
+    let matched_identity: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let matched_cb = Arc::clone(&matched_identity);
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+    configure_context(&mut builder)?;
+    builder.set_psk_server_callback(move |_, identity, output| {
+        let Some(identity) = identity else {
+            return Err(ErrorStack::get());
+        };
+        let Some(psk) = lookup(identity) else {
+            return Err(ErrorStack::get());
+        };
+        if output.len() < psk.len() {
+            return Err(ErrorStack::get());
+        }
+        output[..psk.len()].copy_from_slice(&psk);
+        if let Ok(mut guard) = matched_cb.lock() {
+            *guard = Some(identity.to_vec());
+        }
+        Ok(psk.len())
+    });
+    let acceptor = builder.build();
+    let tls = acceptor.accept(stream).map_err(|error| match error {
+        openssl::ssl::HandshakeError::SetupFailure(error) => error.into(),
+        openssl::ssl::HandshakeError::Failure(mid) => mid.into_error().into(),
+        openssl::ssl::HandshakeError::WouldBlock(_) => {
+            anyhow::anyhow!("TLS-PSK handshake would block")
+        }
+    })?;
+    let identity = matched_identity
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| anyhow::anyhow!("TLS-PSK handshake succeeded without identity"))?;
+    Ok((tls, identity))
 }
 
 pub fn connect_psk(stream: TcpStream, key: &ShareKey) -> Result<SslStream<TcpStream>> {

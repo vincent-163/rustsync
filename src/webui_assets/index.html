@@ -184,6 +184,29 @@ tr:hover td { background: var(--accent-soft); }
 }
 .modal-bg.open { display: flex; }
 .modal { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; width: min(380px, 92vw); }
+.modal.wide { width: min(640px, 95vw); max-height: 90vh; overflow-y: auto; }
+.folder-bar {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  padding: 7px 16px;
+  display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.folder-bar.visible { display: flex; }
+.folder-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border);
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text);
+}
+.folder-pill.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.folder-pill:hover { border-color: var(--accent); }
+.dot-sm { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--muted); }
+.dot-sm.ok { background: var(--ok); }
+.dot-sm.warn { background: var(--warn); }
+.dot-sm.err { background: var(--err); }
+.form-grid { display: grid; grid-template-columns: 150px 1fr; gap: 8px 10px; align-items: center; margin-bottom: 12px; }
+.form-grid label { color: var(--muted); font-size: 12px; font-weight: 600; }
+.form-grid input[type="text"], .form-grid input[type="number"], .form-grid select { width: 100%; }
 textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 .chk { width: 15px; height: 15px; cursor: pointer; accent-color: var(--accent); }
 .muted { color: var(--muted); }
@@ -209,8 +232,17 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   </div>
 </header>
 
+<div id="folderBar" class="folder-bar">
+  <span class="muted" style="font-size:12px;font-weight:600;">文件夹:</span>
+  <div id="folderPills" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"></div>
+  <span style="flex:1;"></span>
+  <span id="daemonListenPill" class="badge mono" style="display:none;"></span>
+  <button id="btnQuickAddFolder" class="primary" style="display:none;">+ 新增文件夹</button>
+</div>
+
 <nav>
   <button class="tab-btn active" data-tab="overview">概览 Overview</button>
+  <button class="tab-btn" data-tab="folders" id="tabBtnFolders" style="display:none;">文件夹管理 Folders</button>
   <button class="tab-btn" data-tab="snapshots" id="tabBtnSnapshots" style="display:none;">快照 Snapshots</button>
   <button class="tab-btn" data-tab="files">文件与元数据 Explorer</button>
   <button class="tab-btn" data-tab="peers">连接与传输 Peers</button>
@@ -251,6 +283,40 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       <div class="card">
         <h3><span>监听模式与文件系统能力</span><span id="cfgWatchBadge" class="badge ok">-</span></h3>
         <div id="kvFs" class="kv"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FOLDERS MANAGEMENT TAB (Daemon Mode) -->
+  <section id="tab-folders" class="panel">
+    <div class="banner">
+      <span><strong>安全说明：</strong>删除文件夹配置<strong>仅停止并取消同步托管</strong>，绝不会删除磁盘上的任何业务文件或快照数据。</span>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span id="foldersConfigPath" class="mono muted" style="font-size:11px;"></span>
+        <button id="btnAddFolder" class="primary">+ 新增文件夹</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>
+        <span>托管文件夹列表</span>
+        <span id="foldersCountBadge" class="badge accent">0</span>
+      </h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID / 名称</th>
+              <th>模式</th>
+              <th>状态</th>
+              <th>本地路径 / 子路径</th>
+              <th>监听 / 对端</th>
+              <th class="num">规模 / 快照</th>
+              <th class="num">Peer</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="foldersTbody"></tbody>
+        </table>
       </div>
     </div>
   </section>
@@ -511,6 +577,100 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   <div id="drawerBody"></div>
 </aside>
 
+<!-- FOLDER ADD/EDIT MODAL -->
+<div id="folderModal" class="modal-bg">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 id="folderModalTitle" style="margin:0;">新增同步文件夹</h3>
+      <button id="btnCloseFolderModal">关闭</button>
+    </div>
+    <div class="form-grid">
+      <label for="fId">文件夹 ID (slug)</label>
+      <input id="fId" type="text" placeholder="如 docs / photos / all">
+
+      <label for="fLabel">显示名称 (Label)</label>
+      <input id="fLabel" type="text" placeholder="可选，便于区分">
+
+      <label for="fMode">模式 (Mode)</label>
+      <select id="fMode">
+        <option value="sync-server">双向同步服务端 (sync-server)</option>
+        <option value="sync-client">双向同步客户端 (sync-client)</option>
+        <option value="snapshot-publisher">快照发布端 (snapshot-publisher)</option>
+        <option value="snapshot-subscriber">快照订阅端 (snapshot-subscriber)</option>
+      </select>
+
+      <label for="fEnabled">启用状态</label>
+      <label style="display:flex;align-items:center;gap:6px;color:var(--text);">
+        <input id="fEnabled" type="checkbox" checked> 立即启用并随守护进程自启
+      </label>
+
+      <label for="fRoot">根目录 (root)</label>
+      <input id="fRoot" type="text" placeholder="/data 或 /mnt/disk/folder">
+
+      <label for="fKey">共享密钥 (key)</label>
+      <div style="display:flex;gap:6px;">
+        <input id="fKey" type="text" placeholder="ShareKey 或 ${RUSTSYNC_KEY}（编辑时留空保留原值）" style="flex:1;">
+        <button id="btnGenKey" type="button">生成密钥</button>
+      </div>
+
+      <label for="fIgnorePerms">忽略权限位</label>
+      <label style="display:flex;align-items:center;gap:6px;color:var(--text);">
+        <input id="fIgnorePerms" type="checkbox" checked> ignore_perms（跳过 chmod 与 mode 抖动）
+      </label>
+
+      <label for="fIgnoreFile" class="f-sync f-pub">忽略规则文件</label>
+      <input id="fIgnoreFile" class="f-sync f-pub" type="text" placeholder="可选，如 /data/Sync/all/.stignore">
+
+      <label for="fPeer" class="f-peer">对端地址 (peer)</label>
+      <input id="fPeer" class="f-peer" type="text" placeholder="192.168.37.2:22080">
+
+      <label for="fListen" class="f-listen">独立监听地址</label>
+      <input id="fListen" class="f-listen" type="text" placeholder="留空则自动复用 daemon 共享监听端口">
+
+      <label for="fSubpath" class="f-pub">子路径 (subpath)</label>
+      <input id="fSubpath" class="f-pub" type="text" placeholder="可选，如 Sync/all">
+
+      <label for="fSnapInterval" class="f-pub">快照期望间隔</label>
+      <input id="fSnapInterval" class="f-pub" type="text" placeholder="60s">
+
+      <label for="fExpFactor" class="f-pub">指数系数 (exp_factor)</label>
+      <input id="fExpFactor" class="f-pub" type="text" placeholder="2.718281828459045">
+
+      <label for="fMinRetain" class="f-pub f-sub">最小保留快照数</label>
+      <input id="fMinRetain" class="f-pub f-sub" type="number" min="1" placeholder="1">
+
+      <label for="fPickPolicy" class="f-sub">选片策略</label>
+      <select id="fPickPolicy" class="f-sub">
+        <option value="newer-longest-ttl">newer-longest-ttl（推荐：优先更新且最久）</option>
+        <option value="longest-ttl-all">longest-ttl-all</option>
+        <option value="newest-first">newest-first</option>
+      </select>
+
+      <label for="fSeedFrom" class="f-sub">CoW 引导目录</label>
+      <input id="fSeedFrom" class="f-sub" type="text" placeholder="可选，如 /mnt/disk/all-new">
+
+      <label for="fWatchMode" class="f-sync">监听后端</label>
+      <select id="fWatchMode" class="f-sync">
+        <option value="auto">auto</option>
+        <option value="bcachefs">bcachefs</option>
+        <option value="fanotify">fanotify</option>
+        <option value="inotify">inotify</option>
+      </select>
+
+      <label for="fVersioning" class="f-sync">历史版本保留</label>
+      <select id="fVersioning" class="f-sync">
+        <option value="staggered">staggered (Syncthing 阶梯抽稀)</option>
+        <option value="none">none</option>
+      </select>
+    </div>
+    <div id="folderModalErr" style="color:var(--err);font-size:12px;margin-bottom:8px;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button id="btnCancelFolderModal" type="button">取消</button>
+      <button id="btnSaveFolderModal" class="primary" type="button">保存并热生效</button>
+    </div>
+  </div>
+</div>
+
 <!-- AUTH MODAL -->
 <div id="authModal" class="modal-bg">
   <div class="modal">
@@ -545,6 +705,11 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     stignoreLoaded: false,
     authRequired: false,
     authenticated: false,
+    daemonMode: false,
+    daemonInfo: null,
+    folders: [],
+    activeFolderId: '',
+    editingFolderId: null,
   };
 
   const $ = id => document.getElementById(id);
@@ -738,19 +903,315 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     toast('已清除本地密钥与登录 Cookie');
   };
 
+  function withFolder(url) {
+    if (!state.activeFolderId) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return url + sep + 'folder=' + encodeURIComponent(state.activeFolderId);
+  }
+
+  function modeBadge(mode) {
+    if (mode === 'snapshot-publisher') return '<span class="badge accent">快照发布</span>';
+    if (mode === 'snapshot-subscriber') return '<span class="badge ok">快照订阅</span>';
+    if (mode === 'sync-server' || mode === 'server') return '<span class="badge accent">双向 Server</span>';
+    if (mode === 'sync-client' || mode === 'client') return '<span class="badge">双向 Client</span>';
+    return `<span class="badge">${esc(mode)}</span>`;
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tabName));
+    state.tab = tabName;
+    if (tabName === 'folders') loadFolders();
+    if (tabName === 'snapshots') loadSnapshots();
+    if (tabName === 'files') loadTree();
+    if (tabName === 'peers') loadPeers();
+    if (tabName === 'rules') loadRules();
+  }
+
+  function selectFolder(id) {
+    if (!id || id === state.activeFolderId) return;
+    state.activeFolderId = id;
+    try { sessionStorage.setItem('rustsync_active_folder', id); } catch (_) {}
+    state.dir = '';
+    state.offset = 0;
+    state.q = '';
+    state.pendingChanges.clear();
+    state.stignoreLoaded = false;
+    renderFolderBar();
+    refreshAll();
+    if (state.tab === 'files') loadTree();
+  }
+
+  function renderFolderBar() {
+    const bar = $('folderBar');
+    if (state.daemonMode || state.folders.length > 1) {
+      bar.classList.add('visible');
+    } else {
+      bar.classList.remove('visible');
+    }
+    $('tabBtnFolders').style.display = state.daemonMode ? 'inline-block' : 'none';
+    $('btnQuickAddFolder').style.display = state.daemonMode ? '' : 'none';
+    if (state.daemonInfo && state.daemonInfo.listen_actual) {
+      $('daemonListenPill').style.display = '';
+      $('daemonListenPill').textContent = '共享端口: ' + state.daemonInfo.listen_actual;
+    } else {
+      $('daemonListenPill').style.display = 'none';
+    }
+    $('folderPills').innerHTML = state.folders.map(f => {
+      const dotCls = f.last_error ? 'err' : (f.running ? (f.scan_active ? 'warn' : 'ok') : '');
+      const activeCls = f.id === state.activeFolderId ? 'active' : '';
+      return `<button class="folder-pill ${activeCls}" data-fid="${esc(f.id)}">
+        <span class="dot-sm ${dotCls}"></span>
+        <span>${esc(f.label)}</span>
+        <span class="muted" style="font-size:11px;">(${esc(f.mode)})</span>
+      </button>`;
+    }).join('');
+    $('folderPills').querySelectorAll('.folder-pill').forEach(btn => {
+      btn.onclick = () => selectFolder(btn.dataset.fid);
+    });
+  }
+
+  async function loadFolders() {
+    const d = await api('/api/v1/folders');
+    state.daemonMode = Boolean(d.daemon && d.daemon.daemon_mode);
+    state.daemonInfo = d.daemon || null;
+    state.folders = d.folders || [];
+    if (!state.activeFolderId || !state.folders.some(f => f.id === state.activeFolderId)) {
+      let saved = '';
+      try { saved = sessionStorage.getItem('rustsync_active_folder') || ''; } catch (_) {}
+      if (saved && state.folders.some(f => f.id === saved)) {
+        state.activeFolderId = saved;
+      } else {
+        state.activeFolderId = (d.daemon && d.daemon.default_folder_id) || (state.folders[0] ? state.folders[0].id : '');
+      }
+    }
+    renderFolderBar();
+    $('foldersCountBadge').textContent = String(state.folders.length);
+    if (d.daemon && d.daemon.config_path) {
+      $('foldersConfigPath').textContent = '配置: ' + d.daemon.config_path;
+    }
+    $('foldersTbody').innerHTML = state.folders.length ? state.folders.map(f => {
+      const stBadge = f.last_error
+        ? `<span class="badge err" title="${esc(f.last_error)}">异常</span>`
+        : (f.running ? `<span class="badge ok">运行中 · ${esc(f.phase)}</span>` : '<span class="badge">已停止</span>');
+      const rootTxt = f.subpath ? `${f.root} <span class="muted">(subpath: ${esc(f.subpath)})</span>` : esc(f.root);
+      const scaleTxt = f.snapshot_count > 0
+        ? `${f.snapshot_count} 快照 · ${fmtNum(f.file_count)} 文件 · ${fmtBytes(f.total_size)}`
+        : `${fmtNum(f.file_count)} 文件 · ${fmtBytes(f.total_size)}`;
+      return `<tr>
+        <td><strong>${esc(f.label)}</strong><div class="mono muted">${esc(f.id)}</div></td>
+        <td>${modeBadge(f.mode)}</td>
+        <td>${stBadge}${f.last_error ? `<div style="color:var(--err);font-size:11px;max-width:220px;word-break:break-word;">${esc(f.last_error)}</div>` : ''}</td>
+        <td class="mono">${rootTxt}</td>
+        <td class="mono">${esc(f.endpoint || '-')}</td>
+        <td class="num mono">${scaleTxt}</td>
+        <td class="num mono">${f.peers_connected}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn-f-view" data-fid="${esc(f.id)}">查看</button>
+          <button class="btn-f-toggle" data-fid="${esc(f.id)}" data-run="${f.running ? '1' : '0'}">${f.running ? '停止' : '启动'}</button>
+          <button class="btn-f-edit" data-fid="${esc(f.id)}">编辑</button>
+          <button class="danger btn-f-del" data-fid="${esc(f.id)}">删除</button>
+        </td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="8" class="muted" style="text-align:center;padding:18px;">尚未配置任何同步文件夹，点击右上角「+ 新增文件夹」开始。</td></tr>';
+
+    $('foldersTbody').querySelectorAll('.btn-f-view').forEach(b => {
+      b.onclick = () => { selectFolder(b.dataset.fid); switchTab('overview'); };
+    });
+    $('foldersTbody').querySelectorAll('.btn-f-toggle').forEach(b => {
+      b.onclick = async () => {
+        const fid = b.dataset.fid;
+        const action = b.dataset.run === '1' ? 'stop' : 'start';
+        try {
+          await api(`/api/v1/folders/${encodeURIComponent(fid)}/${action}`, { method: 'POST' });
+          toast(`文件夹 ${fid} 已${action === 'start' ? '启动' : '停止'}`);
+          await loadFolders();
+          if (fid === state.activeFolderId) await loadStatus();
+        } catch (e) { toast('操作失败: ' + e.message); }
+      };
+    });
+    $('foldersTbody').querySelectorAll('.btn-f-edit').forEach(b => {
+      b.onclick = () => openFolderModal(b.dataset.fid);
+    });
+    $('foldersTbody').querySelectorAll('.btn-f-del').forEach(b => {
+      b.onclick = async () => {
+        const fid = b.dataset.fid;
+        if (!confirm(`确认从守护配置中移除文件夹 "${fid}" 吗？\n\n安全提示：仅停止同步并移除配置，绝不会删除磁盘上的任何文件或快照！`)) return;
+        try {
+          await api(`/api/v1/folders/${encodeURIComponent(fid)}`, { method: 'DELETE' });
+          toast(`已移除文件夹 ${fid}（磁盘文件完好保留）`);
+          if (state.activeFolderId === fid) state.activeFolderId = '';
+          await loadFolders();
+          if (state.activeFolderId) await loadStatus();
+        } catch (e) { toast('移除失败: ' + e.message); }
+      };
+    });
+  }
+
+  function updateFolderModalFields() {
+    const mode = $('fMode').value;
+    const isSync = mode === 'sync-server' || mode === 'sync-client';
+    const isPub = mode === 'snapshot-publisher';
+    const isSub = mode === 'snapshot-subscriber';
+    const isPeer = mode === 'sync-client' || mode === 'snapshot-subscriber';
+    const isListen = mode === 'sync-server' || mode === 'snapshot-publisher';
+    document.querySelectorAll('#folderModal .form-grid > *').forEach(el => {
+      if (!el.classList.contains('f-sync') && !el.classList.contains('f-pub') && !el.classList.contains('f-sub') && !el.classList.contains('f-peer') && !el.classList.contains('f-listen')) {
+        return;
+      }
+      const show = (el.classList.contains('f-sync') && isSync)
+        || (el.classList.contains('f-pub') && isPub)
+        || (el.classList.contains('f-sub') && isSub)
+        || (el.classList.contains('f-peer') && isPeer)
+        || (el.classList.contains('f-listen') && isListen);
+      el.style.display = show ? '' : 'none';
+    });
+  }
+  $('fMode').onchange = updateFolderModalFields;
+
+  async function openFolderModal(editId) {
+    state.editingFolderId = editId || null;
+    $('folderModalErr').textContent = '';
+    $('fId').disabled = Boolean(editId);
+    if (!editId) {
+      $('folderModalTitle').textContent = '新增同步文件夹';
+      $('fId').value = '';
+      $('fLabel').value = '';
+      $('fMode').value = 'sync-server';
+      $('fEnabled').checked = true;
+      $('fRoot').value = '';
+      $('fKey').value = '';
+      $('fIgnorePerms').checked = true;
+      $('fIgnoreFile').value = '';
+      $('fPeer').value = '';
+      $('fListen').value = '';
+      $('fSubpath').value = '';
+      $('fSnapInterval').value = '60s';
+      $('fExpFactor').value = '2.718281828459045';
+      $('fMinRetain').value = '1';
+      $('fPickPolicy').value = 'newer-longest-ttl';
+      $('fSeedFrom').value = '';
+      $('fWatchMode').value = 'auto';
+      $('fVersioning').value = 'staggered';
+    } else {
+      $('folderModalTitle').textContent = '编辑文件夹: ' + editId;
+      try {
+        const res = await api(`/api/v1/folders/${encodeURIComponent(editId)}`);
+        const f = res.folder;
+        $('fId').value = f.id || editId;
+        $('fLabel').value = f.label || '';
+        $('fMode').value = f.mode || 'sync-server';
+        $('fEnabled').checked = f.enabled !== false;
+        $('fRoot').value = f.root || '';
+        $('fKey').value = f.key_is_placeholder ? (f.key || '') : '';
+        $('fKey').placeholder = f.key_is_placeholder ? f.key : `留空保留当前密钥 (${f.key_masked || '****'})`;
+        $('fIgnorePerms').checked = Boolean(f.ignore_perms);
+        $('fIgnoreFile').value = f.ignore_file || '';
+        $('fPeer').value = f.peer || '';
+        $('fListen').value = f.listen || '';
+        $('fSubpath').value = f.subpath || '';
+        $('fSnapInterval').value = f.snapshot_interval || '60s';
+        $('fExpFactor').value = f.exp_factor != null ? String(f.exp_factor) : '2.718281828459045';
+        $('fMinRetain').value = f.snapshot_min_retain != null ? String(f.snapshot_min_retain) : '1';
+        $('fPickPolicy').value = f.pick_policy || 'newer-longest-ttl';
+        $('fSeedFrom').value = f.seed_from || '';
+        $('fWatchMode').value = f.watch_mode || 'auto';
+        $('fVersioning').value = f.versioning || 'staggered';
+      } catch (e) {
+        toast('加载文件夹配置失败: ' + e.message);
+        return;
+      }
+    }
+    updateFolderModalFields();
+    $('folderModal').classList.add('open');
+  }
+  const closeFolderModal = () => $('folderModal').classList.remove('open');
+  $('btnCloseFolderModal').onclick = closeFolderModal;
+  $('btnCancelFolderModal').onclick = closeFolderModal;
+  $('btnAddFolder').onclick = () => openFolderModal(null);
+  $('btnQuickAddFolder').onclick = () => openFolderModal(null);
+
+  $('btnGenKey').onclick = async () => {
+    try {
+      const r = await api('/api/v1/keys/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ read_write: true }),
+      });
+      $('fKey').value = r.key;
+      toast('已生成新 ShareKey（RW）');
+    } catch (e) { toast('生成密钥失败: ' + e.message); }
+  };
+
+  $('btnSaveFolderModal').onclick = async () => {
+    $('folderModalErr').textContent = '';
+    const mode = $('fMode').value;
+    const payload = {
+      id: $('fId').value.trim(),
+      label: $('fLabel').value.trim() || null,
+      enabled: $('fEnabled').checked,
+      mode,
+      root: $('fRoot').value.trim(),
+      key: $('fKey').value.trim(),
+      ignore_perms: $('fIgnorePerms').checked,
+    };
+    const optStr = id => { const v = $(id).value.trim(); return v ? v : null; };
+    if (mode === 'sync-server' || mode === 'sync-client') {
+      payload.ignore_file = optStr('fIgnoreFile');
+      payload.watch_mode = $('fWatchMode').value;
+      payload.versioning = $('fVersioning').value;
+      payload.keep_alive = true;
+    }
+    if (mode === 'sync-client' || mode === 'snapshot-subscriber') {
+      payload.peer = optStr('fPeer');
+    }
+    if (mode === 'sync-server' || mode === 'snapshot-publisher') {
+      payload.listen = optStr('fListen');
+    }
+    if (mode === 'snapshot-publisher') {
+      payload.ignore_file = optStr('fIgnoreFile');
+      payload.subpath = optStr('fSubpath');
+      payload.snapshot_interval = optStr('fSnapInterval') || '60s';
+      const ef = parseFloat($('fExpFactor').value);
+      if (!isNaN(ef)) payload.exp_factor = ef;
+      const mr = parseInt($('fMinRetain').value, 10);
+      if (!isNaN(mr)) payload.snapshot_min_retain = mr;
+    }
+    if (mode === 'snapshot-subscriber') {
+      payload.pick_policy = $('fPickPolicy').value;
+      payload.seed_from = optStr('fSeedFrom');
+      const mr = parseInt($('fMinRetain').value, 10);
+      if (!isNaN(mr)) payload.snapshot_min_retain = mr;
+    }
+
+    try {
+      if (state.editingFolderId) {
+        await api(`/api/v1/folders/${encodeURIComponent(state.editingFolderId)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(`已更新文件夹 ${state.editingFolderId} 并热生效`);
+      } else {
+        await api('/api/v1/folders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(`已新增文件夹 ${payload.id} 并写入配置`);
+        state.activeFolderId = payload.id;
+      }
+      closeFolderModal();
+      await loadFolders();
+      await loadStatus();
+    } catch (e) {
+      $('folderModalErr').textContent = e.message;
+    }
+  };
+
   // Tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.onclick = () => {
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-      btn.classList.add('active');
-      state.tab = btn.dataset.tab;
-      $('tab-' + state.tab).classList.add('active');
-      if (state.tab === 'snapshots') loadSnapshots();
-      if (state.tab === 'files') loadTree();
-      if (state.tab === 'peers') loadPeers();
-      if (state.tab === 'rules') loadRules();
-    };
+    btn.onclick = () => switchTab(btn.dataset.tab);
   });
 
   function renderSnapTable(tbodyId, list, nowMs, latestId) {
@@ -776,7 +1237,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   }
 
   async function loadSnapshots() {
-    const d = await api('/api/v1/snapshots');
+    const d = await api(withFolder('/api/v1/snapshots'));
     if (!d.enabled || !d.snapshot) return;
     const s = d.snapshot;
     const nowMs = d.now_ms || Date.now();
@@ -815,10 +1276,14 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   }
 
   async function loadStatus() {
-    const d = await api('/api/v1/status');
+    if (state.daemonMode && !state.activeFolderId) return;
+    const d = await api(withFolder('/api/v1/status'));
     const cfg = d.config;
     if (d.snapshot_mode) {
       $('tabBtnSnapshots').style.display = 'inline-block';
+    } else {
+      $('tabBtnSnapshots').style.display = 'none';
+      if (state.tab === 'snapshots') switchTab('overview');
     }
     $('hdrDevice').textContent = cfg.device_name;
     $('hdrRole').textContent = cfg.role.toUpperCase();
@@ -852,6 +1317,8 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       $('scanBreakdown').textContent = `${fmtNum(sc.cached_hits)} 命中 / ${fmtNum(sc.rehashed_files)} 哈希 / ${fmtNum(sc.dir_count)} 目录`;
       $('scanEta').textContent = `ckpt=${sc.checkpoints} · ${fmtDur(sc.elapsed_secs)} · ETA ${sc.eta_secs != null ? fmtDur(sc.eta_secs) : '-'}`;
       $('scanCurFile').textContent = sc.current_file || (sc.last_completed_at ? '上次完成: ' + fmtTime(sc.last_completed_at) : '-');
+    } else {
+      $('scanCard').style.display = 'none';
     }
 
     $('kvNode').innerHTML = [
@@ -953,7 +1420,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       show_disk: state.showDisk ? '1' : '0',
     });
     if (state.q) qs.set('q', state.q);
-    const d = await api('/api/v1/tree?' + qs.toString());
+    const d = await api(withFolder('/api/v1/tree?' + qs.toString()));
     state.total = d.total;
     const ds = d.dir_summary || {};
     $('dirSummaryPill').textContent = `本层汇总: ${fmtNum(ds.file_count)} 文件 · ${fmtNum(ds.dir_count)} 目录 · ${fmtBytes(ds.total_size)}`;
@@ -1030,7 +1497,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     $('drawerBg').classList.add('open');
     $('entryDrawer').classList.add('open');
     try {
-      const d = await api('/api/v1/entry?path=' + encodeURIComponent(path));
+      const d = await api(withFolder('/api/v1/entry?path=' + encodeURIComponent(path)));
       const m = d.metadata;
       const hashRow = (label, val) => {
         if (!val) return '';
@@ -1108,7 +1575,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     const changes = Array.from(state.pendingChanges.values());
     if (!changes.length) return;
     try {
-      await api('/api/v1/selection', {
+      await api(withFolder('/api/v1/selection'), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ changes }),
@@ -1144,7 +1611,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   $('btnNextPage').onclick = () => { if (state.offset + state.limit < state.total) { state.offset += state.limit; loadTree(); } };
 
   async function loadPeers() {
-    const d = await api('/api/v1/peers');
+    const d = await api(withFolder('/api/v1/peers'));
     $('peersCountBadge').textContent = String(d.peers.length);
     $('peersTbody').innerHTML = d.peers.length ? d.peers.map(p => {
       const upDur = p.connected_at && !p.disconnected_at ? fmtDur(d.now - p.connected_at) : '-';
@@ -1195,7 +1662,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   $('eventFilter').onchange = renderEvents;
 
   async function loadRules() {
-    const sel = await api('/api/v1/selection');
+    const sel = await api(withFolder('/api/v1/selection'));
     const rules = sel.config.rules || [];
     $('uiRulesTbody').innerHTML = rules.length ? rules.map(r => `<tr>
       <td><span class="badge ${r.action === 'include' ? 'ok' : 'warn'}">${esc(r.action)}</span></td>
@@ -1206,7 +1673,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     $('uiRulesTbody').querySelectorAll('.btn-del-rule').forEach(btn => {
       btn.onclick = async () => {
         const next = rules.filter(r => r.path !== btn.dataset.path);
-        await api('/api/v1/selection', {
+        await api(withFolder('/api/v1/selection'), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ rules: next }),
@@ -1217,7 +1684,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     });
 
     if (!state.stignoreLoaded || $('stignoreText').readOnly) {
-      const st = await api('/api/v1/stignore');
+      const st = await api(withFolder('/api/v1/stignore'));
       $('stignoreTitle').textContent = `.stignore (${st.path}) — ${st.line_count} 行 / ${st.rule_count} 条规则`;
       $('stignoreText').value = st.content;
       state.stignoreLoaded = true;
@@ -1240,7 +1707,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     const p = $('testPathInput').value.trim();
     if (!p) return;
     try {
-      const r = await api('/api/v1/selection/test?path=' + encodeURIComponent(p));
+      const r = await api(withFolder('/api/v1/selection/test?path=' + encodeURIComponent(p)));
       const e = r.explanation;
       $('testPathResult').innerHTML =
         `<div>结果: ${e.allowed ? '<span class="badge ok">允许同步</span>' : '<span class="badge warn">已排除/忽略</span>'} · 原因: ${reasonBadge(e.reason, e.matched_rule)} · 遍历子树: <strong>${r.allows_traversal}</strong></div>` +
@@ -1258,7 +1725,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   };
   $('btnSaveStignore').onclick = async () => {
     try {
-      const r = await api('/api/v1/stignore', {
+      const r = await api(withFolder('/api/v1/stignore'), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: $('stignoreText').value }),
@@ -1275,10 +1742,13 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
 
   async function refreshAll() {
     try {
-      await loadStatus();
-      if (state.tab === 'snapshots') await loadSnapshots();
-      else if (state.tab === 'peers') await loadPeers();
-      else if (state.tab === 'rules') await loadRules();
+      await loadFolders();
+      if (state.activeFolderId || !state.daemonMode) {
+        await loadStatus();
+        if (state.tab === 'snapshots') await loadSnapshots();
+        else if (state.tab === 'peers') await loadPeers();
+        else if (state.tab === 'rules') await loadRules();
+      }
     } catch (_) {}
   }
 

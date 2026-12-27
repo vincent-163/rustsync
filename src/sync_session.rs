@@ -409,6 +409,7 @@ pub struct SyncNode {
     web_listen: Option<String>,
     web_token: Option<String>,
     web_runtime: Option<Arc<WebRuntimeState>>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl SyncNode {
@@ -478,7 +479,23 @@ impl SyncNode {
             web_listen: None,
             web_token: None,
             web_runtime: None,
+            stop: None,
         })
+    }
+
+    pub fn share_key(&self) -> &ShareKey {
+        &self.key
+    }
+
+    pub fn with_stop_flag(mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn fs_capabilities(&self) -> FsCapabilities {
@@ -982,21 +999,80 @@ impl SyncNode {
                 }
             });
         }
-        loop {
-            let (stream, peer) = listener.accept().context("accept upstream peer")?;
-            let sync = active_node.clone();
-            thread::spawn(move || {
-                let peer_str = peer.to_string();
-                if let Err(error) = sync.serve_stream_with_peer(stream, &peer_str) {
-                    eprintln!("upstream peer {peer} disconnected: {error:#}");
-                    if let Some(rt) = sync.web_runtime() {
-                        rt.peer_disconnected(&peer_str, Some(format!("{error:#}")), false);
-                    }
-                } else if let Some(rt) = sync.web_runtime() {
-                    rt.peer_disconnected(&peer_str, None, false);
+        let _ = listener.set_nonblocking(true);
+        let mut handlers = Vec::new();
+        while !active_node.is_stopped() {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let sync = active_node.clone();
+                    handlers.push(thread::spawn(move || {
+                        let peer_str = peer.to_string();
+                        if let Err(error) = sync.serve_stream_with_peer(stream, &peer_str) {
+                            eprintln!("upstream peer {peer} disconnected: {error:#}");
+                            if let Some(rt) = sync.web_runtime() {
+                                rt.peer_disconnected(&peer_str, Some(format!("{error:#}")), false);
+                            }
+                        } else if let Some(rt) = sync.web_runtime() {
+                            rt.peer_disconnected(&peer_str, None, false);
+                        }
+                    }));
                 }
-            });
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => {
+                    return Err(error).context("accept upstream peer");
+                }
+            }
         }
+        for h in handlers {
+            let _ = h.join();
+        }
+        Ok(())
+    }
+
+    /// Dispatch a raw TCP stream (for shared-listener fallback).
+    pub fn serve_stream_with_peer_pub(&self, stream: TcpStream, peer_addr: &str) -> Result<()> {
+        self.serve_stream_with_peer(stream, peer_addr)
+    }
+
+    /// Handle an already-handshaked TLS-PSK stream dispatched by a shared daemon listener.
+    pub fn handle_prehandshaked_tls(
+        &self,
+        mut stream: openssl::ssl::SslStream<TcpStream>,
+        peer_addr: &str,
+    ) -> Result<()> {
+        stream
+            .get_ref()
+            .set_write_timeout(Some(Duration::from_secs(SOCKET_WRITE_TIMEOUT_SECS)))?;
+        stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(100)))?;
+        self.run_connection_with_peer(&mut stream, false, false, peer_addr, "TLS-PSK")
+    }
+
+    /// Complete an SRPEH server handshake from an already-read initial request
+    /// (used by a shared daemon listener multiplexing multiple `sync-server` folders).
+    pub fn handle_preparsed_srpeh(
+        &self,
+        mut stream: TcpStream,
+        initial: &srpeh::SrpehInitialRequest,
+        peer_addr: &str,
+    ) -> Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(SOCKET_WRITE_TIMEOUT_SECS)))?;
+        let material = srpeh::server_handshake_material_with_request(&mut stream, &self.key, initial)?;
+        let peer_encrypted_only = material.peer_is_encrypted_only();
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let mut stream = material.server_stream(stream);
+        self.run_connection_with_peer(
+            &mut stream,
+            false,
+            peer_encrypted_only,
+            peer_addr,
+            "SRPEH/v2",
+        )
     }
 
     pub fn serve_once(&self, listen: &str) -> Result<()> {
@@ -1073,7 +1149,7 @@ impl SyncNode {
         let active_node = self.ensure_web_ui("client", address)?;
         active_node.warm_scan()?;
         let mut backoff = Duration::from_secs(1);
-        loop {
+        while !active_node.is_stopped() {
             if let Some(rt) = active_node.web_runtime() {
                 rt.peer_connecting(address, address, "SRPEH/v2");
             }
@@ -1081,21 +1157,31 @@ impl SyncNode {
                 Ok(()) => {
                     backoff = Duration::from_secs(1);
                     if let Some(rt) = active_node.web_runtime() {
-                        rt.peer_disconnected(address, None, true);
+                        rt.peer_disconnected(address, None, !active_node.is_stopped());
                     }
                 }
                 Err(error) => {
+                    if active_node.is_stopped() {
+                        break;
+                    }
                     eprintln!("upstream connection failed: {error:#}");
                     if let Some(rt) = active_node.web_runtime() {
                         rt.peer_disconnected(address, Some(format!("{error:#}")), true);
                     }
-                    thread::sleep(backoff);
+                    let deadline = Instant::now() + backoff;
+                    while Instant::now() < deadline && !active_node.is_stopped() {
+                        thread::sleep(Duration::from_millis(100));
+                    }
                     backoff = (backoff * 2).min(Duration::from_secs(60));
                     continue;
                 }
             }
-            thread::sleep(Duration::from_secs(1));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline && !active_node.is_stopped() {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
+        Ok(())
     }
 
     pub fn connect_any_once(&self, address: &str) -> Result<()> {
@@ -1342,6 +1428,9 @@ impl SyncNode {
                     sent_get_root = false;
                     merge_request_at = Some(Instant::now());
                 }
+            }
+            if self.is_stopped() {
+                break;
             }
             if merge_request_at.is_some_and(|deadline| Instant::now() >= deadline)
                 && merge_in_flight.is_none()
