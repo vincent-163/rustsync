@@ -16,9 +16,9 @@ use crate::selective::SyncSelection;
 use crate::snapshot_fs::{SnapshotFsBackend, SnapshotFsBackendChoice};
 use crate::snapshot_manifest::{resolve_index_root, SeedVerifyMode, DEFAULT_SNAPSHOT_PIECE_SIZE};
 use crate::snapshot_node::{
-    now_unix_ms, PublisherConfig, SnapshotPublisher, SnapshotPublisherDispatcher,
-    SnapshotSubscriber, SubscriberConfig, DEFAULT_PUBLISHER_IO_CONCURRENCY,
-    DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
+    now_unix_ms, ActiveTcpTracker, PublisherConfig, SnapshotPublisher, SnapshotPublisherDispatcher,
+    SnapshotSubscriber, SnapshotSubscriberControl, SubscriberConfig,
+    DEFAULT_PUBLISHER_IO_CONCURRENCY, DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
 };
 use crate::snapshot_policy::{
     parse_duration_secs, SnapshotPickPolicy, SnapshotScheduleConfig, DEFAULT_EXP_FACTOR,
@@ -109,7 +109,7 @@ impl Default for DaemonSection {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FolderConfig {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,7 +576,7 @@ fn parse_peer_id_hex(value: &str) -> Result<[u8; 20]> {
 
 #[derive(Clone)]
 pub enum RouteTarget {
-    SyncServer(SyncNode),
+    SyncServer(SyncNode, Arc<ActiveTcpTracker>),
     SnapshotPublisher(SnapshotPublisherDispatcher),
 }
 
@@ -768,7 +768,10 @@ fn dispatch_shared_connection(
         };
         return match target {
             RouteTarget::SnapshotPublisher(disp) => disp.handle_tls_connection(tls_stream, peer_addr),
-            RouteTarget::SyncServer(node) => {
+            RouteTarget::SyncServer(node, tracker) => {
+                let Some(_tcp_guard) = tracker.register(tls_stream.get_ref()) else {
+                    bail!("sync-server folder stopped before handling TLS connection from {peer_addr}");
+                };
                 let res = node.handle_prehandshaked_tls(tls_stream, &peer_str);
                 if let Some(rt) = node.web_runtime() {
                     rt.peer_disconnected(
@@ -790,19 +793,22 @@ fn dispatch_shared_connection(
         let target = {
             let map = routes.read().unwrap();
             map.values().find_map(|entry| match &entry.target {
-                RouteTarget::SyncServer(node)
+                RouteTarget::SyncServer(node, tracker)
                     if entry.share_id.as_slice() == initial.share_id.as_slice() =>
                 {
-                    Some(node.clone())
+                    Some((node.clone(), Arc::clone(tracker)))
                 }
                 _ => None,
             })
         };
-        let Some(node) = target else {
+        let Some((node, tracker)) = target else {
             bail!(
                 "no sync-server folder matches SRPEH share_id {} from {peer_addr}",
                 hex::encode(&initial.share_id)
             );
+        };
+        let Some(_tcp_guard) = tracker.register(&stream) else {
+            bail!("sync-server folder stopped before handling SRPEH connection from {peer_addr}");
         };
         let res = node.handle_preparsed_srpeh(stream, &initial, &peer_str);
         if let Some(rt) = node.web_runtime() {
@@ -816,17 +822,20 @@ fn dispatch_shared_connection(
     }
 
     // 3. Fallback: legacy pre-SRPEH tunnel check preface (when a single sync-server is active).
-    let sync_servers: Vec<SyncNode> = {
+    let sync_servers: Vec<(SyncNode, Arc<ActiveTcpTracker>)> = {
         let map = routes.read().unwrap();
         map.values()
             .filter_map(|e| match &e.target {
-                RouteTarget::SyncServer(n) => Some(n.clone()),
+                RouteTarget::SyncServer(n, tracker) => Some((n.clone(), Arc::clone(tracker))),
                 _ => None,
             })
             .collect()
     };
     if sync_servers.len() == 1 {
-        let node = &sync_servers[0];
+        let (node, tracker) = &sync_servers[0];
+        let Some(_tcp_guard) = tracker.register(&stream) else {
+            bail!("sync-server folder stopped before handling legacy connection from {peer_addr}");
+        };
         let res = node.serve_stream_with_peer_pub(stream, &peer_str);
         if let Some(rt) = node.web_runtime() {
             rt.peer_disconnected(
@@ -849,12 +858,47 @@ fn dispatch_shared_connection(
 // Managed Folder Runtime & DaemonManager
 // ============================================================================
 
+enum FolderControl {
+    None,
+    SnapshotPublisher(SnapshotPublisherDispatcher),
+    SnapshotSubscriber(SnapshotSubscriberControl),
+    SyncServer(Arc<ActiveTcpTracker>),
+}
+
+impl FolderControl {
+    fn shutdown_and_stop(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::SnapshotPublisher(disp) => disp.shutdown_and_stop(),
+            Self::SnapshotSubscriber(ctrl) => ctrl.shutdown_and_stop(),
+            Self::SyncServer(tracker) => tracker.shutdown_all(),
+        }
+    }
+
+    fn active_connection_count(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::SnapshotPublisher(disp) => disp.active_connection_count(),
+            Self::SnapshotSubscriber(ctrl) => ctrl.active_connection_count(),
+            Self::SyncServer(tracker) => tracker.active_count(),
+        }
+    }
+
+    fn active_lease_count(&self) -> usize {
+        match self {
+            Self::SnapshotPublisher(disp) => disp.active_lease_count(),
+            _ => 0,
+        }
+    }
+}
+
 struct ManagedFolder {
     config: FolderConfig,
     running: bool,
     last_error: Option<String>,
     runtime: Arc<WebRuntimeState>,
     stop_flag: Option<Arc<AtomicBool>>,
+    control: FolderControl,
     join: Option<JoinHandle<()>>,
     uses_shared_listener: bool,
     effective_endpoint: String,
@@ -1063,6 +1107,24 @@ impl DaemonManager {
             .map(|m| m.config.to_sanitized_json())
     }
 
+    #[doc(hidden)]
+    pub fn folder_active_connection_count(&self, id: &str) -> usize {
+        self.folders
+            .read()
+            .ok()
+            .and_then(|map| map.get(id).map(|m| m.control.active_connection_count()))
+            .unwrap_or(0)
+    }
+
+    #[doc(hidden)]
+    pub fn folder_active_lease_count(&self, id: &str) -> usize {
+        self.folders
+            .read()
+            .ok()
+            .and_then(|map| map.get(id).map(|m| m.control.active_lease_count()))
+            .unwrap_or(0)
+    }
+
     pub fn list_folders(&self) -> FoldersListResponse {
         let cfg = self.config.read().unwrap();
         let order = self.folder_order.read().unwrap();
@@ -1114,26 +1176,125 @@ impl DaemonManager {
             .ok_or_else(|| anyhow::anyhow!("folder '{}' disappeared after add", new_cfg.id))
     }
 
+    /// Merge a JSON object patch onto an existing folder configuration, ensuring
+    /// omitted/undisplayed optional fields are never silently cleared, while
+    /// explicit `null` values still clear optional fields and blank/null `key`
+    /// preserves the existing key (including `${ENV_VAR}` placeholders).
+    ///
+    /// Returns `(FolderSummaryJson, hot_reloaded)` where `hot_reloaded == true`
+    /// indicates an in-place schedule/label update without stopping the folder
+    /// or interrupting active TCP streams / `ConnLease`s.
+    pub fn update_folder_patch(
+        &self,
+        id: &str,
+        patch: serde_json::Value,
+    ) -> Result<(FolderSummaryJson, bool)> {
+        let Some(patch_map) = patch.as_object() else {
+            bail!("folder update payload must be a JSON object");
+        };
+        let existing = self
+            .folders
+            .read()
+            .unwrap()
+            .get(id)
+            .map(|m| m.config.clone())
+            .ok_or_else(|| anyhow::anyhow!("folder '{id}' not found"))?;
+
+        let mut merged_val = serde_json::to_value(&existing)?;
+        let merged_obj = merged_val
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("internal error serializing folder config"))?;
+
+        for (k, v) in patch_map {
+            if k == "key_is_placeholder" || k == "key_masked" {
+                continue;
+            }
+            if k == "id" {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed != id {
+                        bail!("folder id cannot be renamed in place ('{id}' != '{trimmed}')");
+                    }
+                }
+                continue;
+            }
+            if k == "key" {
+                match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) if s.trim().is_empty() => continue,
+                    _ => {}
+                }
+            }
+            merged_obj.insert(k.clone(), v.clone());
+        }
+        merged_obj.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
+
+        let updated: FolderConfig = serde_json::from_value(merged_val)
+            .with_context(|| format!("deserialize merged folder config for '{id}'"))?;
+        self.apply_folder_update(id, updated)
+    }
+
     pub fn update_folder(&self, id: &str, mut updated: FolderConfig) -> Result<FolderSummaryJson> {
         if updated.id.trim().is_empty() {
             updated.id = id.to_owned();
         }
         if updated.id != id {
-            bail!("folder id cannot be renamed in place ('{id}' != '{}')", updated.id);
+            bail!(
+                "folder id cannot be renamed in place ('{id}' != '{}')",
+                updated.id
+            );
         }
 
-        // Preserve existing raw key (including `${ENV_VAR}` placeholder) if edit
-        // omitted or left `key` blank.
-        let existing_key = self
+        let existing = self
             .folders
             .read()
             .unwrap()
             .get(id)
-            .map(|m| m.config.key.clone())
+            .map(|m| m.config.clone())
             .ok_or_else(|| anyhow::anyhow!("folder '{id}' not found"))?;
-        if updated.key.trim().is_empty() {
-            updated.key = existing_key;
+
+        preserve_omitted_fields(&existing, &mut updated);
+        let (summary, _hot) = self.apply_folder_update(id, updated)?;
+        Ok(summary)
+    }
+
+    fn apply_folder_update(
+        &self,
+        id: &str,
+        mut updated: FolderConfig,
+    ) -> Result<(FolderSummaryJson, bool)> {
+        if updated.id.trim().is_empty() {
+            updated.id = id.to_owned();
         }
+        if updated.id != id {
+            bail!(
+                "folder id cannot be renamed in place ('{id}' != '{}')",
+                updated.id
+            );
+        }
+
+        let (existing_cfg, is_running) = {
+            let map = self.folders.read().unwrap();
+            let Some(m) = map.get(id) else {
+                bail!("folder '{id}' not found");
+            };
+            (m.config.clone(), m.running)
+        };
+        if updated.key.trim().is_empty() {
+            updated.key = existing_cfg.key.clone();
+        }
+
+        let hot_eligible = is_running
+            && existing_cfg.enabled
+            && updated.enabled
+            && can_hot_update_folder(&existing_cfg, &updated);
+
+        // Pre-validate hot schedule before touching config on disk.
+        let hot_pub_schedule = if hot_eligible && updated.mode == FolderMode::SnapshotPublisher {
+            Some(build_publisher_schedule(&updated)?)
+        } else {
+            None
+        };
 
         {
             let mut cfg = self.config.write().unwrap();
@@ -1147,7 +1308,57 @@ impl DaemonManager {
             *cfg = candidate;
         }
 
-        // Stop only this folder, replace its config, and restart if enabled.
+        if hot_eligible {
+            let mut applied_hot = false;
+            {
+                let mut map = self.folders.write().unwrap();
+                if let Some(m) = map.get_mut(id) {
+                    if m.running {
+                        match (&m.control, updated.mode) {
+                            (
+                                FolderControl::SnapshotPublisher(disp),
+                                FolderMode::SnapshotPublisher,
+                            ) => {
+                                if let Some(sched) = hot_pub_schedule {
+                                    disp.update_schedule(sched)?;
+                                }
+                                m.config = updated.clone();
+                                applied_hot = true;
+                            }
+                            (
+                                FolderControl::SnapshotSubscriber(ctrl),
+                                FolderMode::SnapshotSubscriber,
+                            ) => {
+                                ctrl.update_min_retain(
+                                    updated.snapshot_min_retain.unwrap_or(DEFAULT_MIN_RETAIN),
+                                );
+                                m.config = updated.clone();
+                                applied_hot = true;
+                            }
+                            (_, FolderMode::SyncServer | FolderMode::SyncClient) => {
+                                m.config = updated.clone();
+                                applied_hot = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if applied_hot {
+                eprintln!(
+                    "[rustsync-daemon] hot-updated folder '{}' in place without restart (mode={})",
+                    id,
+                    updated.mode.as_str()
+                );
+                let summary = self
+                    .folder_summary(id)
+                    .ok_or_else(|| anyhow::anyhow!("folder '{id}' disappeared after hot update"))?;
+                return Ok((summary, true));
+            }
+        }
+
+        // Structural change (or stopped/disabled folder): stop only this folder
+        // (immediately closing active TCP streams), replace config, restart if enabled.
         self.stop_folder_internal(id, false)?;
         let daemon_sec = self.config.read().unwrap().daemon.clone();
         let fresh = build_stopped_folder(&updated, &daemon_sec, self.shared_listen_addr);
@@ -1158,8 +1369,10 @@ impl DaemonManager {
         if updated.enabled {
             let _ = self.start_folder(id);
         }
-        self.folder_summary(id)
-            .ok_or_else(|| anyhow::anyhow!("folder '{id}' disappeared after update"))
+        let summary = self
+            .folder_summary(id)
+            .ok_or_else(|| anyhow::anyhow!("folder '{id}' disappeared after update"))?;
+        Ok((summary, false))
     }
 
     pub fn start_folder(&self, id: &str) -> Result<FolderSummaryJson> {
@@ -1246,7 +1459,7 @@ impl DaemonManager {
             }
         }
 
-        let (stop_flag, join, uses_shared) = {
+        let (stop_flag, control, join, uses_shared) = {
             let mut map = self.folders.write().unwrap();
             let Some(m) = map.get_mut(id) else {
                 bail!("folder '{id}' not found");
@@ -1256,7 +1469,8 @@ impl DaemonManager {
             }
             m.running = false;
             m.runtime.set_phase("stopped");
-            (m.stop_flag.take(), m.join.take(), m.uses_shared_listener)
+            let ctrl = std::mem::replace(&mut m.control, FolderControl::None);
+            (m.stop_flag.take(), ctrl, m.join.take(), m.uses_shared_listener)
         };
 
         if uses_shared {
@@ -1269,10 +1483,13 @@ impl DaemonManager {
         if let Some(flag) = stop_flag {
             flag.store(true, Ordering::SeqCst);
         }
+        let closed_conns = control.shutdown_and_stop();
         if let Some(j) = join {
             let _ = j.join();
         }
-        eprintln!("[rustsync-daemon] stopped folder '{id}'");
+        eprintln!(
+            "[rustsync-daemon] stopped folder '{id}' (closed {closed_conns} active TCP connection(s))"
+        );
         Ok(())
     }
 
@@ -1338,6 +1555,7 @@ impl DaemonManager {
                 node = node.with_web_runtime(Arc::clone(&rt));
 
                 if uses_shared {
+                    let tracker = ActiveTcpTracker::new();
                     let sl = self
                         .shared_listener
                         .as_ref()
@@ -1345,7 +1563,7 @@ impl DaemonManager {
                     sl.lock().unwrap().register_route(
                         &f.id,
                         &key,
-                        RouteTarget::SyncServer(node.clone()),
+                        RouteTarget::SyncServer(node.clone(), Arc::clone(&tracker)),
                     )?;
                     let stop_bg = Arc::clone(&stop_flag);
                     let rt_bg = Arc::clone(&rt);
@@ -1366,6 +1584,7 @@ impl DaemonManager {
                         last_error: None,
                         runtime: rt,
                         stop_flag: Some(stop_flag),
+                        control: FolderControl::SyncServer(tracker),
                         join: Some(join),
                         uses_shared_listener: true,
                         effective_endpoint: endpoint,
@@ -1389,6 +1608,7 @@ impl DaemonManager {
                         last_error: None,
                         runtime: rt,
                         stop_flag: Some(stop_flag),
+                        control: FolderControl::None,
                         join: Some(join),
                         uses_shared_listener: false,
                         effective_endpoint: endpoint,
@@ -1423,6 +1643,7 @@ impl DaemonManager {
                     last_error: None,
                     runtime: rt,
                     stop_flag: Some(stop_flag),
+                    control: FolderControl::None,
                     join: Some(join),
                     uses_shared_listener: false,
                     effective_endpoint: peer,
@@ -1472,7 +1693,7 @@ impl DaemonManager {
                     sl.lock().unwrap().register_route(
                         &f.id,
                         &key,
-                        RouteTarget::SnapshotPublisher(disp),
+                        RouteTarget::SnapshotPublisher(disp.clone()),
                     )?;
                 }
 
@@ -1493,6 +1714,7 @@ impl DaemonManager {
                     last_error: None,
                     runtime: rt,
                     stop_flag: Some(stop_flag),
+                    control: FolderControl::SnapshotPublisher(disp),
                     join: Some(join),
                     uses_shared_listener: uses_shared,
                     effective_endpoint: actual_endpoint,
@@ -1519,6 +1741,7 @@ impl DaemonManager {
                     SnapshotSubscriber::new_managed(sub_cfg, true, Arc::clone(&stop_flag))?
                 };
                 let rt = subscriber.web_runtime();
+                let ctrl = subscriber.control();
                 let fid = f.id.clone();
                 let rt_bg = Arc::clone(&rt);
                 let join = thread::spawn(move || {
@@ -1536,6 +1759,7 @@ impl DaemonManager {
                     last_error: None,
                     runtime: rt,
                     stop_flag: Some(stop_flag),
+                    control: FolderControl::SnapshotSubscriber(ctrl),
                     join: Some(join),
                     uses_shared_listener: false,
                     effective_endpoint: peer,
@@ -1615,14 +1839,74 @@ fn build_sync_node(
     Ok(node)
 }
 
-fn build_publisher_config(
-    f: &FolderConfig,
-    daemon: &DaemonSection,
-    key: ShareKey,
-    peer_id: [u8; 20],
-    listen: String,
-) -> Result<PublisherConfig> {
-    let selection = build_selection_for_folder(f)?;
+fn preserve_omitted_fields(existing: &FolderConfig, updated: &mut FolderConfig) {
+    if updated.key.trim().is_empty() {
+        updated.key = existing.key.clone();
+    }
+    if updated.mode != existing.mode {
+        return;
+    }
+    macro_rules! keep_if_none {
+        ($field:ident) => {
+            if updated.$field.is_none() {
+                updated.$field = existing.$field.clone();
+            }
+        };
+    }
+    keep_if_none!(peer_id);
+    keep_if_none!(include);
+    keep_if_none!(exclude);
+    keep_if_none!(keep_alive);
+    keep_if_none!(rescan_interval_secs);
+    keep_if_none!(versioning_dir);
+    keep_if_none!(versioning_max_age_secs);
+    keep_if_none!(versioning_cleanup_interval_secs);
+    keep_if_none!(initial_conflict_policy);
+    keep_if_none!(bcachefs_anchor_snapshot);
+    keep_if_none!(no_discovery);
+    if updated.trackers.is_empty() && !existing.trackers.is_empty() {
+        updated.trackers = existing.trackers.clone();
+    }
+    keep_if_none!(snapshot_dir);
+    keep_if_none!(fs_backend);
+    keep_if_none!(snapshot_max_ttl);
+    keep_if_none!(snapshot_gc_grace_secs);
+    keep_if_none!(piece_size);
+    keep_if_none!(publish_immediately);
+    keep_if_none!(io_concurrency);
+    keep_if_none!(seed_verify);
+    keep_if_none!(reconnect_secs);
+}
+
+fn can_hot_update_folder(old: &FolderConfig, new: &FolderConfig) -> bool {
+    if old.mode != new.mode {
+        return false;
+    }
+    let mut a = old.clone();
+    let mut b = new.clone();
+    strip_hot_updatable_fields(&mut a);
+    strip_hot_updatable_fields(&mut b);
+    a == b
+}
+
+fn strip_hot_updatable_fields(cfg: &mut FolderConfig) {
+    cfg.label = None;
+    match cfg.mode {
+        FolderMode::SnapshotPublisher => {
+            cfg.snapshot_interval = None;
+            cfg.exp_factor = None;
+            cfg.snapshot_min_retain = None;
+            cfg.snapshot_max_ttl = None;
+            cfg.snapshot_gc_grace_secs = None;
+        }
+        FolderMode::SnapshotSubscriber => {
+            cfg.snapshot_min_retain = None;
+        }
+        FolderMode::SyncServer | FolderMode::SyncClient => {}
+    }
+}
+
+fn build_publisher_schedule(f: &FolderConfig) -> Result<SnapshotScheduleConfig> {
     let interval_secs = match f.snapshot_interval.as_deref() {
         Some(s) => parse_duration_secs(s)?,
         None => 60.0,
@@ -1634,6 +1918,27 @@ fn build_publisher_config(
         }
         None => None,
     };
+    let schedule = SnapshotScheduleConfig {
+        interval_secs,
+        exp_factor: f.exp_factor.unwrap_or(DEFAULT_EXP_FACTOR),
+        max_ttl_secs,
+        min_retain: f.snapshot_min_retain.unwrap_or(DEFAULT_MIN_RETAIN),
+        gc_grace_secs: f.snapshot_gc_grace_secs.unwrap_or(DEFAULT_GC_GRACE_SECS),
+        publish_immediately: f.publish_immediately.unwrap_or(true),
+    };
+    schedule.validate()?;
+    Ok(schedule)
+}
+
+fn build_publisher_config(
+    f: &FolderConfig,
+    daemon: &DaemonSection,
+    key: ShareKey,
+    peer_id: [u8; 20],
+    listen: String,
+) -> Result<PublisherConfig> {
+    let selection = build_selection_for_folder(f)?;
+    let schedule = build_publisher_schedule(f)?;
     let fs_backend_choice = match f.fs_backend.as_deref() {
         Some(b) => SnapshotFsBackendChoice::parse(b)?,
         None => SnapshotFsBackendChoice::Auto,
@@ -1646,14 +1951,7 @@ fn build_publisher_config(
         key,
         device_name: daemon.device_name.clone(),
         peer_id,
-        schedule: SnapshotScheduleConfig {
-            interval_secs,
-            exp_factor: f.exp_factor.unwrap_or(DEFAULT_EXP_FACTOR),
-            max_ttl_secs,
-            min_retain: f.snapshot_min_retain.unwrap_or(DEFAULT_MIN_RETAIN),
-            gc_grace_secs: f.snapshot_gc_grace_secs.unwrap_or(DEFAULT_GC_GRACE_SECS),
-            publish_immediately: f.publish_immediately.unwrap_or(true),
-        },
+        schedule,
         fs_backend_choice,
         piece_size: f.piece_size.unwrap_or(DEFAULT_SNAPSHOT_PIECE_SIZE),
         io_concurrency: f
@@ -1800,6 +2098,7 @@ fn build_stopped_folder(
         last_error: None,
         runtime,
         stop_flag: None,
+        control: FolderControl::None,
         join: None,
         uses_shared_listener: false,
         effective_endpoint: endpoint,

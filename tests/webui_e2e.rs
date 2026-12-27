@@ -491,11 +491,16 @@ fn webui_live_hot_reload_selective_sync_is_strictly_non_destructive() {
         "initial sync did not converge"
     );
 
-    // Verify peer monitoring API sees connected peer + upload stats.
-    let (st, peers_json) = http_json(web_addr, "GET", "/api/v1/peers", &[], None);
-    assert_eq!(st, 200);
-    assert!(!peers_json["peers"].as_array().unwrap().is_empty());
-    assert!(peers_json["totals"]["files_uploaded"].as_u64().unwrap() >= 2);
+    // Verify peer monitoring API sees connected peer + upload stats (wait briefly for server finish_transfer).
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let (st, peers_json) = http_json(web_addr, "GET", "/api/v1/peers", &[], None);
+            st == 200
+                && !peers_json["peers"].as_array().unwrap().is_empty()
+                && peers_json["totals"]["files_uploaded"].as_u64().unwrap() >= 2
+        }),
+        "peer monitoring API did not report >=2 uploaded files"
+    );
 
     // Uncheck `stop` directory via WebUI API on peer-a!
     let (st, _) = http_json(

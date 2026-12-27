@@ -8,7 +8,11 @@ use rustsync::snapshot_node::{
     SnapshotSubscriber, SubscriberConfig, DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
 };
 use rustsync::snapshot_policy::SnapshotPickPolicy;
+use rustsync::snapshot_protocol::{
+    read_frame_blocking, write_frame, SnapshotControlMsg, SnapshotFrame, SNAPSHOT_PROTOCOL_VERSION,
+};
 use rustsync::sync_session::{random_peer_id, SyncNode};
+use rustsync::tls::connect_psk;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -559,6 +563,466 @@ fn webui_multifolder_auth_isolation_and_hot_lifecycle_without_disrupting_sibling
         fs::read(snap_a_sub.join("latest").join("v2.txt")).unwrap(),
         b"snap-a-v2-after-b-deleted"
     );
+
+    mgr.stop_all();
+}
+
+#[test]
+fn webui_put_preserves_omitted_v3_fields_and_html_exposes_v3_inputs() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("daemon.toml");
+
+    let pub_root = dir.path().join("pub-root");
+    let pub_sub = pub_root.join("Sync").join("all");
+    let pub_snaps = dir.path().join("pub-snaps");
+    let sub_root = dir.path().join("sub-root");
+    let seed_dir = dir.path().join("seed-dir");
+    for p in [&pub_sub, &pub_snaps, &sub_root, &seed_dir] {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(pub_sub.join("a.txt"), b"hello-v3").unwrap();
+
+    let key_pub = gen_key_string();
+    let key_sub = gen_key_string();
+    let token = "test-v3-preserve-token";
+
+    unsafe {
+        std::env::set_var("RUSTSYNC_TEST_PRESERVE_PUB_KEY", &key_pub);
+        std::env::set_var("RUSTSYNC_TEST_PRESERVE_SUB_KEY", &key_sub);
+    }
+
+    let mut f_pub = default_folder(
+        "all",
+        FolderMode::SnapshotPublisher,
+        pub_root.clone(),
+        "${RUSTSYNC_TEST_PRESERVE_PUB_KEY}".to_owned(),
+    );
+    f_pub.subpath = Some(PathBuf::from("Sync/all"));
+    f_pub.snapshot_dir = Some(pub_snaps.clone());
+    f_pub.fs_backend = Some("auto".to_owned());
+    f_pub.snapshot_interval = Some("60s".to_owned());
+    f_pub.snapshot_max_ttl = Some("30d".to_owned());
+    f_pub.snapshot_gc_grace_secs = Some(600);
+    f_pub.io_concurrency = Some(16);
+    f_pub.piece_size = Some(131072);
+
+    let mut f_sub = default_folder(
+        "sub-all",
+        FolderMode::SnapshotSubscriber,
+        sub_root.clone(),
+        "${RUSTSYNC_TEST_PRESERVE_SUB_KEY}".to_owned(),
+    );
+    f_sub.enabled = false;
+    f_sub.peer = Some("127.0.0.1:22080".to_owned());
+    f_sub.pick_policy = Some("newer-longest-ttl".to_owned());
+    f_sub.seed_from = Some(seed_dir.clone());
+    f_sub.seed_verify = Some("mtime-size".to_owned());
+    f_sub.io_concurrency = Some(8);
+    f_sub.reconnect_secs = Some(15);
+
+    let cfg = DaemonConfig {
+        daemon: DaemonSection {
+            device_name: "preserve-node".to_owned(),
+            listen: Some("127.0.0.1:0".to_owned()),
+            web_listen: Some("127.0.0.1:0".to_owned()),
+            web_token: Some(token.to_owned()),
+        },
+        folders: vec![f_pub, f_sub],
+    };
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    let backend: Arc<dyn SnapshotFsBackend> = MockSnapshotFsBackend::new();
+    let mgr = DaemonManager::from_config_with_test_backend(cfg_path.clone(), cfg, Some(backend))
+        .unwrap();
+    let web_addr = mgr.spawn_webui().unwrap().unwrap();
+    mgr.start_all();
+
+    // 1. Verify embedded WebUI HTML contains all v3 edit modal inputs and merge base.
+    let (st_html, html) = http_request(web_addr, "GET", "/", None, None);
+    assert_eq!(st_html, 200);
+    for needle in [
+        "fIoConcurrency",
+        "fSeedVerify",
+        "fSnapMaxTtl",
+        "fSnapGcGrace",
+        "fFsBackend",
+        "fSnapshotDir",
+        "editingFolderRaw",
+    ] {
+        assert!(
+            html.contains(needle),
+            "WebUI HTML missing expected v3 field/helper '{needle}'"
+        );
+    }
+
+    // 2. Partial PUT changing only snapshot_interval must preserve every omitted field!
+    let partial_pub = serde_json::json!({
+        "id": "all",
+        "mode": "snapshot-publisher",
+        "root": pub_root,
+        "key": "",
+        "snapshot_interval": "15m"
+    })
+    .to_string();
+    let (st_put, body_put) = http_request(
+        web_addr,
+        "PUT",
+        "/api/v1/folders/all",
+        Some(token),
+        Some(&partial_pub),
+    );
+    assert_eq!(st_put, 200, "partial PUT failed: {body_put}");
+    let put_json: serde_json::Value = serde_json::from_str(&body_put).unwrap();
+    assert_eq!(put_json["hot_reloaded"], true);
+
+    let (st_get, body_get) = http_request(web_addr, "GET", "/api/v1/folders/all", Some(token), None);
+    assert_eq!(st_get, 200);
+    let fj = &serde_json::from_str::<serde_json::Value>(&body_get).unwrap()["folder"];
+    assert_eq!(fj["snapshot_interval"], "15m");
+    assert_eq!(fj["io_concurrency"], 16);
+    assert_eq!(fj["subpath"], "Sync/all");
+    assert_eq!(fj["snapshot_max_ttl"], "30d");
+    assert_eq!(fj["snapshot_gc_grace_secs"], 600);
+    assert_eq!(fj["piece_size"], 131072);
+    assert_eq!(fj["key"], "${RUSTSYNC_TEST_PRESERVE_PUB_KEY}");
+
+    // 3. Partial PUT on subscriber must preserve seed_verify='mtime-size', io_concurrency=8, seed_from, reconnect_secs!
+    let partial_sub = serde_json::json!({
+        "label": "Updated Subscriber"
+    })
+    .to_string();
+    let (st_sub, body_sub) = http_request(
+        web_addr,
+        "PUT",
+        "/api/v1/folders/sub-all",
+        Some(token),
+        Some(&partial_sub),
+    );
+    assert_eq!(st_sub, 200, "partial subscriber PUT failed: {body_sub}");
+    let (_, body_sub_get) =
+        http_request(web_addr, "GET", "/api/v1/folders/sub-all", Some(token), None);
+    let sj = &serde_json::from_str::<serde_json::Value>(&body_sub_get).unwrap()["folder"];
+    assert_eq!(sj["label"], "Updated Subscriber");
+    assert_eq!(sj["seed_verify"], "mtime-size");
+    assert_eq!(sj["io_concurrency"], 8);
+    assert_eq!(sj["reconnect_secs"], 15);
+    assert_eq!(sj["seed_from"], seed_dir.to_string_lossy().as_ref());
+    assert_eq!(sj["key"], "${RUSTSYNC_TEST_PRESERVE_SUB_KEY}");
+
+    // 4. Direct Rust `DaemonManager::update_folder` with None advanced fields also preserves them.
+    let mut struct_update = default_folder(
+        "sub-all",
+        FolderMode::SnapshotSubscriber,
+        sub_root,
+        String::new(),
+    );
+    struct_update.enabled = false;
+    struct_update.peer = Some("127.0.0.1:22080".to_owned());
+    struct_update.seed_from = Some(seed_dir);
+    struct_update.seed_verify = None;
+    struct_update.io_concurrency = None;
+    struct_update.reconnect_secs = None;
+    mgr.update_folder("sub-all", struct_update).unwrap();
+    let after_struct = mgr.get_folder_config_sanitized("sub-all").unwrap();
+    assert_eq!(after_struct["seed_verify"], "mtime-size");
+    assert_eq!(after_struct["io_concurrency"], 8);
+    assert_eq!(after_struct["reconnect_secs"], 15);
+
+    mgr.stop_all();
+}
+
+#[test]
+fn hot_schedule_update_preserves_active_stream_and_lease_and_stop_closes_tcp_immediately() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("daemon.toml");
+
+    let pub_root = dir.path().join("pub-root");
+    let pub_snaps = dir.path().join("pub-snaps");
+    fs::create_dir_all(&pub_root).unwrap();
+    fs::create_dir_all(&pub_snaps).unwrap();
+    fs::write(pub_root.join("data.txt"), b"initial-payload").unwrap();
+
+    let key_str = gen_key_string();
+    let share_key = ShareKey::parse(&key_str).unwrap();
+    let token = "hot-reload-secret-token";
+
+    let mut f_pub = default_folder(
+        "pub",
+        FolderMode::SnapshotPublisher,
+        pub_root.clone(),
+        key_str.clone(),
+    );
+    f_pub.snapshot_dir = Some(pub_snaps);
+    f_pub.snapshot_interval = Some("3600s".to_owned());
+    f_pub.exp_factor = Some(std::f64::consts::E);
+    f_pub.snapshot_min_retain = Some(1);
+    f_pub.snapshot_gc_grace_secs = Some(300);
+    f_pub.io_concurrency = Some(4);
+
+    let cfg = DaemonConfig {
+        daemon: DaemonSection {
+            device_name: "hot-node".to_owned(),
+            listen: Some("127.0.0.1:0".to_owned()),
+            web_listen: Some("127.0.0.1:0".to_owned()),
+            web_token: Some(token.to_owned()),
+        },
+        folders: vec![f_pub],
+    };
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    let backend: Arc<dyn SnapshotFsBackend> = MockSnapshotFsBackend::new();
+    let mgr = DaemonManager::from_config_with_test_backend(cfg_path, cfg, Some(backend)).unwrap();
+    let web_addr = mgr.spawn_webui().unwrap().unwrap();
+    mgr.start_all();
+    let shared_addr = mgr.shared_listen_addr().unwrap();
+
+    // Wait for initial snapshot to publish.
+    let initial_snap_id = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = mgr.list_folders();
+            if let Some(id) = list.folders[0].latest_snapshot.clone() {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for initial publish");
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    // Open a real TLS-PSK client connection and acquire a live ConnLease on the initial snapshot.
+    let stream = TcpStream::connect(shared_addr).expect("connect shared listener");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut tls = connect_psk(stream, &share_key).expect("TLS-PSK connect");
+    write_frame(
+        &mut tls,
+        &SnapshotFrame::Control(SnapshotControlMsg::Hello {
+            protocol: SNAPSHOT_PROTOCOL_VERSION.to_owned(),
+            share_id_hex: hex::encode(share_key.share_id()),
+            device_name: "test-peer".to_owned(),
+            peer_id_hex: hex::encode(random_peer_id()),
+        }),
+    )
+    .unwrap();
+    match read_frame_blocking(&mut tls).unwrap() {
+        SnapshotFrame::Control(SnapshotControlMsg::HelloAck { .. }) => {}
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    // Hold a ConnLease via Ping.
+    write_frame(
+        &mut tls,
+        &SnapshotFrame::Control(SnapshotControlMsg::Ping {
+            seq: 1,
+            lease_snapshot_id: Some(initial_snap_id.clone()),
+            base_lease_snapshot_id: None,
+        }),
+    )
+    .unwrap();
+    match read_frame_blocking(&mut tls).unwrap() {
+        SnapshotFrame::Control(SnapshotControlMsg::Pong { seq: 1, .. }) => {}
+        other => panic!("expected Pong(1), got {other:?}"),
+    }
+    assert_eq!(mgr.folder_active_connection_count("pub"), 1);
+    assert_eq!(mgr.folder_active_lease_count("pub"), 1);
+
+    // 1. Hot-update schedule from 3600s -> 0.08s (plus exp_factor, min_retain, max_ttl, gc_grace, label).
+    let hot_patch = serde_json::json!({
+        "label": "Hot Fast Pub",
+        "snapshot_interval": "80ms",
+        "exp_factor": 2.0,
+        "snapshot_min_retain": 3,
+        "snapshot_max_ttl": "10m",
+        "snapshot_gc_grace_secs": 120
+    })
+    .to_string();
+    let (st_hot, body_hot) = http_request(
+        web_addr,
+        "PUT",
+        "/api/v1/folders/pub",
+        Some(token),
+        Some(&hot_patch),
+    );
+    assert_eq!(st_hot, 200, "hot PUT failed: {body_hot}");
+    let hot_json: serde_json::Value = serde_json::from_str(&body_hot).unwrap();
+    assert_eq!(hot_json["hot_reloaded"], true);
+    assert_eq!(hot_json["folder"]["label"], "Hot Fast Pub");
+
+    // Active connection AND ConnLease MUST remain completely intact!
+    assert_eq!(mgr.folder_active_connection_count("pub"), 1);
+    assert_eq!(mgr.folder_active_lease_count("pub"), 1);
+
+    // Confirm WebUI `/api/v1/snapshots` immediately reflects updated schedule parameters.
+    let (st_snap, body_snap) =
+        http_request(web_addr, "GET", "/api/v1/snapshots?folder=pub", Some(token), None);
+    assert_eq!(st_snap, 200);
+    let snap_json: serde_json::Value = serde_json::from_str(&body_snap).unwrap();
+    assert!((snap_json["snapshot"]["interval_secs"].as_f64().unwrap() - 0.08).abs() < 1e-6);
+    assert!((snap_json["snapshot"]["exp_factor"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert_eq!(snap_json["snapshot"]["min_retain"], 3);
+    assert_eq!(snap_json["snapshot"]["gc_grace_secs"], 120);
+
+    // Confirm the Poisson thread woke immediately (was sleeping ~3600s!) and pushes a new
+    // SnapshotListUpdate over the EXACT SAME unbroken TLS connection!
+    let mut saw_new_snapshot = false;
+    let mut saw_pong2 = false;
+    write_frame(
+        &mut tls,
+        &SnapshotFrame::Control(SnapshotControlMsg::Ping {
+            seq: 2,
+            lease_snapshot_id: Some(initial_snap_id.clone()),
+            base_lease_snapshot_id: None,
+        }),
+    )
+    .unwrap();
+    let wake_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wake_deadline && (!saw_new_snapshot || !saw_pong2) {
+        match read_frame_blocking(&mut tls).expect("same TLS connection must stay alive") {
+            SnapshotFrame::Control(SnapshotControlMsg::Pong { seq: 2, .. }) => {
+                saw_pong2 = true;
+            }
+            SnapshotFrame::Control(SnapshotControlMsg::SnapshotListUpdate { snapshots, .. }) => {
+                if snapshots.len() >= 2 {
+                    saw_new_snapshot = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_pong2, "Pong(2) must succeed on uninterrupted TLS connection");
+    assert!(
+        saw_new_snapshot,
+        "Condvar must wake Poisson thread immediately after hot interval update (3600s -> 80ms)"
+    );
+    assert_eq!(mgr.folder_active_lease_count("pub"), 1);
+
+    // Slow interval back down so no burst frames interfere with the EOF shutdown timing check.
+    let slow_patch = serde_json::json!({ "snapshot_interval": "3600s" }).to_string();
+    let (st_slow, _) = http_request(
+        web_addr,
+        "PUT",
+        "/api/v1/folders/pub",
+        Some(token),
+        Some(&slow_patch),
+    );
+    assert_eq!(st_slow, 200);
+
+    // 2. Structural change OR explicit stop must immediately `shutdown(Shutdown::Both)`
+    //    the active TCP stream so the remote peer observes EOF in milliseconds!
+    tls.get_ref()
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let reader_handle = thread::spawn(move || {
+        let t0 = Instant::now();
+        loop {
+            match read_frame_blocking(&mut tls) {
+                Ok(SnapshotFrame::Control(SnapshotControlMsg::SnapshotListUpdate { .. })) => {
+                    continue;
+                }
+                Ok(_) => continue,
+                Err(_) => return t0.elapsed(),
+            }
+        }
+    });
+
+    // Give reader thread a moment to block inside read_frame_blocking.
+    thread::sleep(Duration::from_millis(60));
+    let t_stop = Instant::now();
+    let (st_stop, body_stop) = http_request(
+        web_addr,
+        "POST",
+        "/api/v1/folders/pub/stop",
+        Some(token),
+        None,
+    );
+    assert_eq!(st_stop, 200, "stop failed: {body_stop}");
+    let stop_elapsed = t_stop.elapsed();
+    let eof_elapsed = reader_handle.join().expect("reader thread joined");
+
+    assert!(
+        eof_elapsed < Duration::from_millis(1500),
+        "remote peer should observe TCP EOF in milliseconds upon folder stop, took {eof_elapsed:?}"
+    );
+    assert!(
+        stop_elapsed < Duration::from_secs(2),
+        "stop_folder should complete quickly, took {stop_elapsed:?}"
+    );
+    assert_eq!(mgr.folder_active_connection_count("pub"), 0);
+
+    // 3. Restart folder, connect again, then trigger a structural PUT (`io_concurrency: 8`)
+    //    and verify `hot_reloaded == false`, old TCP stream immediately sees EOF, and
+    //    a fresh connection succeeds!
+    let (st_start, _) = http_request(
+        web_addr,
+        "POST",
+        "/api/v1/folders/pub/start",
+        Some(token),
+        None,
+    );
+    assert_eq!(st_start, 200);
+
+    let stream2 = TcpStream::connect(shared_addr).expect("reconnect shared listener");
+    stream2
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut tls2 = connect_psk(stream2, &share_key).expect("TLS-PSK reconnect");
+    write_frame(
+        &mut tls2,
+        &SnapshotFrame::Control(SnapshotControlMsg::Hello {
+            protocol: SNAPSHOT_PROTOCOL_VERSION.to_owned(),
+            share_id_hex: hex::encode(share_key.share_id()),
+            device_name: "test-peer-2".to_owned(),
+            peer_id_hex: hex::encode(random_peer_id()),
+        }),
+    )
+    .unwrap();
+    let _ = read_frame_blocking(&mut tls2).unwrap();
+
+    let reader2 = thread::spawn(move || {
+        let t0 = Instant::now();
+        while read_frame_blocking(&mut tls2).is_ok() {}
+        t0.elapsed()
+    });
+    thread::sleep(Duration::from_millis(60));
+
+    let struct_patch = serde_json::json!({ "io_concurrency": 8 }).to_string();
+    let (st_struct, body_struct) = http_request(
+        web_addr,
+        "PUT",
+        "/api/v1/folders/pub",
+        Some(token),
+        Some(&struct_patch),
+    );
+    assert_eq!(st_struct, 200, "structural PUT failed: {body_struct}");
+    let struct_json: serde_json::Value = serde_json::from_str(&body_struct).unwrap();
+    assert_eq!(struct_json["hot_reloaded"], false);
+    let eof2 = reader2.join().unwrap();
+    assert!(
+        eof2 < Duration::from_millis(1500),
+        "structural PUT restart must immediately close old TCP stream, took {eof2:?}"
+    );
+
+    // Fresh connection succeeds on restarted publisher.
+    let stream3 = TcpStream::connect(shared_addr).expect("connect after structural restart");
+    stream3
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut tls3 = connect_psk(stream3, &share_key).expect("TLS-PSK after restart");
+    write_frame(
+        &mut tls3,
+        &SnapshotFrame::Control(SnapshotControlMsg::Hello {
+            protocol: SNAPSHOT_PROTOCOL_VERSION.to_owned(),
+            share_id_hex: hex::encode(share_key.share_id()),
+            device_name: "test-peer-3".to_owned(),
+            peer_id_hex: hex::encode(random_peer_id()),
+        }),
+    )
+    .unwrap();
+    match read_frame_blocking(&mut tls3).unwrap() {
+        SnapshotFrame::Control(SnapshotControlMsg::HelloAck { .. }) => {}
+        other => panic!("expected HelloAck after restart, got {other:?}"),
+    }
+    drop(tls3);
 
     mgr.stop_all();
 }

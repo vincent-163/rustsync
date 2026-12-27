@@ -630,14 +630,34 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       <label for="fSubpath" class="f-pub">子路径 (subpath)</label>
       <input id="fSubpath" class="f-pub" type="text" placeholder="可选，如 Sync/all">
 
+      <label for="fSnapshotDir" class="f-pub">快照目录 (snapshot_dir)</label>
+      <input id="fSnapshotDir" class="f-pub" type="text" placeholder="留空自动使用同级隐藏目录">
+
+      <label for="fFsBackend" class="f-pub f-sub">文件系统后端 (fs_backend)</label>
+      <select id="fFsBackend" class="f-pub f-sub">
+        <option value="auto">auto（自动探测）</option>
+        <option value="bcachefs">bcachefs</option>
+        <option value="btrfs">btrfs</option>
+        <option value="zfs">zfs</option>
+      </select>
+
       <label for="fSnapInterval" class="f-pub">快照期望间隔</label>
-      <input id="fSnapInterval" class="f-pub" type="text" placeholder="60s">
+      <input id="fSnapInterval" class="f-pub" type="text" placeholder="60s / 15m">
 
       <label for="fExpFactor" class="f-pub">指数系数 (exp_factor)</label>
       <input id="fExpFactor" class="f-pub" type="text" placeholder="2.718281828459045">
 
       <label for="fMinRetain" class="f-pub f-sub">最小保留快照数</label>
       <input id="fMinRetain" class="f-pub f-sub" type="number" min="1" placeholder="1">
+
+      <label for="fSnapMaxTtl" class="f-pub">最大快照 TTL (snapshot_max_ttl)</label>
+      <input id="fSnapMaxTtl" class="f-pub" type="text" placeholder="留空/0 不限，如 365d">
+
+      <label for="fSnapGcGrace" class="f-pub">GC 租约宽限秒 (gc_grace_secs)</label>
+      <input id="fSnapGcGrace" class="f-pub" type="number" min="0" placeholder="300">
+
+      <label for="fIoConcurrency" class="f-pub f-sub">并发 I/O 线程 (io_concurrency)</label>
+      <input id="fIoConcurrency" class="f-pub f-sub" type="number" min="1" max="128" placeholder="默认: 发布 16 / 订阅 8">
 
       <label for="fPickPolicy" class="f-sub">选片策略</label>
       <select id="fPickPolicy" class="f-sub">
@@ -648,6 +668,12 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
 
       <label for="fSeedFrom" class="f-sub">CoW 引导目录</label>
       <input id="fSeedFrom" class="f-sub" type="text" placeholder="可选，如 /mnt/disk/all-new">
+
+      <label for="fSeedVerify" class="f-sub">引导校验模式 (seed_verify)</label>
+      <select id="fSeedVerify" class="f-sub">
+        <option value="mtime-size">mtime-size（极速 FICLONERANGE）</option>
+        <option value="blake3">blake3（全文件内容校验）</option>
+      </select>
 
       <label for="fWatchMode" class="f-sync">监听后端</label>
       <select id="fWatchMode" class="f-sync">
@@ -710,6 +736,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     folders: [],
     activeFolderId: '',
     editingFolderId: null,
+    editingFolderRaw: null,
   };
 
   const $ = id => document.getElementById(id);
@@ -1071,6 +1098,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
 
   async function openFolderModal(editId) {
     state.editingFolderId = editId || null;
+    state.editingFolderRaw = null;
     $('folderModalErr').textContent = '';
     $('fId').disabled = Boolean(editId);
     if (!editId) {
@@ -1081,16 +1109,23 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       $('fEnabled').checked = true;
       $('fRoot').value = '';
       $('fKey').value = '';
+      $('fKey').placeholder = 'ShareKey 或 ${RUSTSYNC_KEY}';
       $('fIgnorePerms').checked = true;
       $('fIgnoreFile').value = '';
       $('fPeer').value = '';
       $('fListen').value = '';
       $('fSubpath').value = '';
+      $('fSnapshotDir').value = '';
+      $('fFsBackend').value = 'auto';
       $('fSnapInterval').value = '60s';
       $('fExpFactor').value = '2.718281828459045';
       $('fMinRetain').value = '1';
+      $('fSnapMaxTtl').value = '';
+      $('fSnapGcGrace').value = '300';
+      $('fIoConcurrency').value = '';
       $('fPickPolicy').value = 'newer-longest-ttl';
       $('fSeedFrom').value = '';
+      $('fSeedVerify').value = 'mtime-size';
       $('fWatchMode').value = 'auto';
       $('fVersioning').value = 'staggered';
     } else {
@@ -1098,6 +1133,10 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       try {
         const res = await api(`/api/v1/folders/${encodeURIComponent(editId)}`);
         const f = res.folder;
+        const base = Object.assign({}, f);
+        delete base.key_is_placeholder;
+        delete base.key_masked;
+        state.editingFolderRaw = base;
         $('fId').value = f.id || editId;
         $('fLabel').value = f.label || '';
         $('fMode').value = f.mode || 'sync-server';
@@ -1110,11 +1149,17 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
         $('fPeer').value = f.peer || '';
         $('fListen').value = f.listen || '';
         $('fSubpath').value = f.subpath || '';
+        $('fSnapshotDir').value = f.snapshot_dir || '';
+        $('fFsBackend').value = f.fs_backend || 'auto';
         $('fSnapInterval').value = f.snapshot_interval || '60s';
         $('fExpFactor').value = f.exp_factor != null ? String(f.exp_factor) : '2.718281828459045';
         $('fMinRetain').value = f.snapshot_min_retain != null ? String(f.snapshot_min_retain) : '1';
+        $('fSnapMaxTtl').value = f.snapshot_max_ttl || '';
+        $('fSnapGcGrace').value = f.snapshot_gc_grace_secs != null ? String(f.snapshot_gc_grace_secs) : '';
+        $('fIoConcurrency').value = f.io_concurrency != null ? String(f.io_concurrency) : '';
         $('fPickPolicy').value = f.pick_policy || 'newer-longest-ttl';
         $('fSeedFrom').value = f.seed_from || '';
+        $('fSeedVerify').value = f.seed_verify || 'mtime-size';
         $('fWatchMode').value = f.watch_mode || 'auto';
         $('fVersioning').value = f.versioning || 'staggered';
       } catch (e) {
@@ -1146,21 +1191,34 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
   $('btnSaveFolderModal').onclick = async () => {
     $('folderModalErr').textContent = '';
     const mode = $('fMode').value;
-    const payload = {
-      id: $('fId').value.trim(),
-      label: $('fLabel').value.trim() || null,
-      enabled: $('fEnabled').checked,
-      mode,
-      root: $('fRoot').value.trim(),
-      key: $('fKey').value.trim(),
-      ignore_perms: $('fIgnorePerms').checked,
-    };
+    // Merge onto full GET /api/v1/folders/<id> base object when editing so
+    // any unshown/advanced fields (e.g., piece_size, trackers, peer_id) are preserved.
+    const payload = (state.editingFolderId && state.editingFolderRaw)
+      ? Object.assign({}, state.editingFolderRaw)
+      : {};
+    delete payload.key_is_placeholder;
+    delete payload.key_masked;
+
+    payload.id = $('fId').value.trim();
+    payload.label = $('fLabel').value.trim() || null;
+    payload.enabled = $('fEnabled').checked;
+    payload.mode = mode;
+    payload.root = $('fRoot').value.trim();
+    payload.key = $('fKey').value.trim();
+    payload.ignore_perms = $('fIgnorePerms').checked;
+
     const optStr = id => { const v = $(id).value.trim(); return v ? v : null; };
+    const optInt = id => {
+      const v = $(id).value.trim();
+      if (!v) return null;
+      const n = parseInt(v, 10);
+      return isNaN(n) ? null : n;
+    };
     if (mode === 'sync-server' || mode === 'sync-client') {
       payload.ignore_file = optStr('fIgnoreFile');
       payload.watch_mode = $('fWatchMode').value;
       payload.versioning = $('fVersioning').value;
-      payload.keep_alive = true;
+      if (payload.keep_alive == null) payload.keep_alive = true;
     }
     if (mode === 'sync-client' || mode === 'snapshot-subscriber') {
       payload.peer = optStr('fPeer');
@@ -1171,27 +1229,35 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     if (mode === 'snapshot-publisher') {
       payload.ignore_file = optStr('fIgnoreFile');
       payload.subpath = optStr('fSubpath');
+      payload.snapshot_dir = optStr('fSnapshotDir');
+      payload.fs_backend = $('fFsBackend').value || 'auto';
       payload.snapshot_interval = optStr('fSnapInterval') || '60s';
       const ef = parseFloat($('fExpFactor').value);
       if (!isNaN(ef)) payload.exp_factor = ef;
-      const mr = parseInt($('fMinRetain').value, 10);
-      if (!isNaN(mr)) payload.snapshot_min_retain = mr;
+      payload.snapshot_min_retain = optInt('fMinRetain');
+      payload.snapshot_max_ttl = optStr('fSnapMaxTtl');
+      payload.snapshot_gc_grace_secs = optInt('fSnapGcGrace');
+      payload.io_concurrency = optInt('fIoConcurrency');
     }
     if (mode === 'snapshot-subscriber') {
+      payload.fs_backend = $('fFsBackend').value || 'auto';
       payload.pick_policy = $('fPickPolicy').value;
       payload.seed_from = optStr('fSeedFrom');
-      const mr = parseInt($('fMinRetain').value, 10);
-      if (!isNaN(mr)) payload.snapshot_min_retain = mr;
+      payload.seed_verify = $('fSeedVerify').value || 'mtime-size';
+      payload.snapshot_min_retain = optInt('fMinRetain');
+      payload.io_concurrency = optInt('fIoConcurrency');
     }
 
     try {
       if (state.editingFolderId) {
-        await api(`/api/v1/folders/${encodeURIComponent(state.editingFolderId)}`, {
+        const res = await api(`/api/v1/folders/${encodeURIComponent(state.editingFolderId)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        toast(`已更新文件夹 ${state.editingFolderId} 并热生效`);
+        toast(res.hot_reloaded
+          ? `已无中断热更新文件夹 ${state.editingFolderId}（未断开活跃连接）`
+          : `已更新并重启文件夹 ${state.editingFolderId}`);
       } else {
         await api('/api/v1/folders', {
           method: 'POST',
@@ -1204,6 +1270,7 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
       closeFolderModal();
       await loadFolders();
       await loadStatus();
+      if (state.tab === 'snapshots') await loadSnapshots();
     } catch (e) {
       $('folderModalErr').textContent = e.message;
     }
@@ -1245,8 +1312,9 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     const syncMode = (s.active_op && s.active_op.sync_mode) || s.last_sync_mode || 'idle';
     $('snapKpiRole').textContent = `${s.role.toUpperCase()} (${syncMode})`;
     const seedInfo = s.seed_verify ? ` · seed=${s.seed_verify}` : '';
+    const ivInfo = s.interval_secs != null ? ` · Δ=${fmtDur(s.interval_secs)}` : '';
     const baseInfo = s.last_base_snapshot_id ? ` · base=${s.last_base_snapshot_id}` : '';
-    $('snapKpiFs').textContent = `FS: ${s.fs_backend} · io=${s.io_concurrency || 1}${seedInfo} · min_retain=${s.min_retain}${baseInfo}`;
+    $('snapKpiFs').textContent = `FS: ${s.fs_backend} · io=${s.io_concurrency || 1}${ivInfo}${seedInfo} · min_retain=${s.min_retain}${baseInfo}`;
     $('snapKpiAlive').textContent = String((s.snapshots || []).length);
     $('snapKpiLatest').textContent = s.local_latest_id ? `Latest: ${s.local_latest_id}` : '等待首个快照';
     const pct = (s.stats.cow_savings_ratio * 100).toFixed(1) + '%';

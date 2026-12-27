@@ -54,11 +54,11 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -456,6 +456,80 @@ impl PublisherConfig {
     }
 }
 
+/// Tracks cloned active `TcpStream` handles for a managed folder or listener
+/// so stopping the folder can immediately call `shutdown(Shutdown::Both)` on
+/// every live socket, giving remote peers millisecond-level EOF instead of
+/// leaving orphaned `ESTABLISHED` connections with Recv-Q buildup.
+#[derive(Default)]
+pub struct ActiveTcpTracker {
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    streams: Mutex<HashMap<u64, TcpStream>>,
+}
+
+impl ActiveTcpTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.streams.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Register an active `TcpStream` by cloning its socket handle. Returns
+    /// `None` (and immediately shuts down the stream) if the tracker has
+    /// already been closed.
+    pub fn register(self: &Arc<Self>, stream: &TcpStream) -> Option<ActiveTcpGuard> {
+        let Ok(cloned) = stream.try_clone() else {
+            return None;
+        };
+        let mut map = self.streams.lock().unwrap();
+        if self.closed.load(Ordering::SeqCst) {
+            drop(map);
+            let _ = cloned.shutdown(Shutdown::Both);
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        map.insert(id, cloned);
+        Some(ActiveTcpGuard {
+            tracker: Arc::clone(self),
+            id,
+        })
+    }
+
+    /// Mark the tracker closed and immediately `shutdown(Shutdown::Both)` every
+    /// tracked socket. Returns the number of live sockets shut down.
+    pub fn shutdown_all(&self) -> usize {
+        self.closed.store(true, Ordering::SeqCst);
+        let drained: Vec<TcpStream> = {
+            let mut map = self.streams.lock().unwrap();
+            map.drain().map(|(_, s)| s).collect()
+        };
+        let count = drained.len();
+        for s in drained {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        count
+    }
+}
+
+pub struct ActiveTcpGuard {
+    tracker: Arc<ActiveTcpTracker>,
+    id: u64,
+}
+
+impl Drop for ActiveTcpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.tracker.streams.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
 struct PublishedEntry {
     summary: SnapshotSummary,
     path: PathBuf,
@@ -463,6 +537,9 @@ struct PublishedEntry {
 
 struct PublisherInner {
     cfg: PublisherConfig,
+    schedule: RwLock<SnapshotScheduleConfig>,
+    schedule_notify: (Mutex<u64>, Condvar),
+    active_streams: Arc<ActiveTcpTracker>,
     subpath: Option<PathBuf>,
     snapshot_dir: PathBuf,
     backend: Arc<dyn SnapshotFsBackend>,
@@ -580,6 +657,67 @@ impl PublisherInner {
             self.web_runtime.set_snapshot_state(ws.clone());
         }
     }
+
+    fn current_schedule(&self) -> SnapshotScheduleConfig {
+        self.schedule.read().unwrap().clone()
+    }
+
+    fn bump_schedule_notify(&self) {
+        if let Ok(mut gen) = self.schedule_notify.0.lock() {
+            *gen = gen.wrapping_add(1);
+        }
+        self.schedule_notify.1.notify_all();
+    }
+
+    /// Hot-update Poisson schedule & GC retention parameters without stopping
+    /// the folder, disconnecting active peers, or releasing `ConnLease`s.
+    fn update_schedule(&self, new_schedule: SnapshotScheduleConfig) -> Result<()> {
+        new_schedule.validate()?;
+        {
+            let mut guard = self.schedule.write().unwrap();
+            *guard = new_schedule.clone();
+        }
+        self.web_runtime
+            .set_rescan_interval_secs(new_schedule.interval_secs.round().max(1.0) as u64);
+        if let Ok(mut ws) = self.web_state.write() {
+            ws.interval_secs = Some(new_schedule.interval_secs);
+            ws.exp_factor = Some(new_schedule.exp_factor);
+            ws.max_ttl_secs = new_schedule.max_ttl_secs;
+            ws.min_retain = new_schedule.min_retain;
+            ws.gc_grace_secs = Some(new_schedule.gc_grace_secs);
+            self.web_runtime.set_snapshot_state(ws.clone());
+        }
+        self.web_runtime.push_event(
+            "config_reload",
+            None,
+            None,
+            format!(
+                "hot-updated snapshot schedule (interval={}s, exp_factor={:.6}, min_retain={}, max_ttl={:?}, gc_grace={}s)",
+                new_schedule.interval_secs,
+                new_schedule.exp_factor,
+                new_schedule.min_retain,
+                new_schedule.max_ttl_secs,
+                new_schedule.gc_grace_secs,
+            ),
+        );
+        self.bump_schedule_notify();
+        eprintln!(
+            "[rustsync-snap] hot-updated schedule in place (interval={}s, exp_factor={:.6}, min_retain={}, max_ttl={:?}, gc_grace={}s; active_conns={})",
+            new_schedule.interval_secs,
+            new_schedule.exp_factor,
+            new_schedule.min_retain,
+            new_schedule.max_ttl_secs,
+            new_schedule.gc_grace_secs,
+            self.active_streams.active_count(),
+        );
+        Ok(())
+    }
+
+    fn notify_stop(&self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
+        self.bump_schedule_notify();
+        self.active_streams.shutdown_all()
+    }
 }
 
 #[derive(Clone)]
@@ -598,6 +736,30 @@ impl SnapshotPublisherDispatcher {
 
     pub fn web_runtime(&self) -> Arc<WebRuntimeState> {
         Arc::clone(&self.inner.web_runtime)
+    }
+
+    pub fn update_schedule(&self, schedule: SnapshotScheduleConfig) -> Result<()> {
+        self.inner.update_schedule(schedule)
+    }
+
+    pub fn current_schedule(&self) -> SnapshotScheduleConfig {
+        self.inner.current_schedule()
+    }
+
+    pub fn shutdown_and_stop(&self) -> usize {
+        self.inner.notify_stop()
+    }
+
+    pub fn active_connection_count(&self) -> usize {
+        self.inner.active_streams.active_count()
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        self.inner
+            .leases
+            .lock()
+            .map(|m| m.values().sum())
+            .unwrap_or(0)
     }
 }
 
@@ -782,8 +944,12 @@ impl SnapshotPublisher {
             ..Default::default()
         };
 
+        let init_schedule = cfg.schedule.clone();
         let inner = Arc::new(PublisherInner {
             cfg,
+            schedule: RwLock::new(init_schedule),
+            schedule_notify: (Mutex::new(0), Condvar::new()),
+            active_streams: ActiveTcpTracker::new(),
             subpath,
             snapshot_dir,
             backend,
@@ -849,7 +1015,6 @@ impl SnapshotPublisher {
     }
 
     pub fn spawn_background(self) -> PublisherHandle {
-        let stop = Arc::clone(&self.inner.stop);
         let local_addr = self.local_addr;
         let webui_addr = self.webui_addr;
         let inner = Arc::clone(&self.inner);
@@ -862,7 +1027,6 @@ impl SnapshotPublisher {
             inner: self.inner,
             local_addr,
             webui_addr,
-            stop,
             join: Some(handle),
         }
     }
@@ -887,7 +1051,6 @@ pub struct PublisherHandle {
     inner: Arc<PublisherInner>,
     local_addr: SocketAddr,
     webui_addr: Option<SocketAddr>,
-    stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -916,8 +1079,16 @@ impl PublisherHandle {
         self.inner.web_state.read().unwrap().stats.clone()
     }
 
+    pub fn update_schedule(&self, schedule: SnapshotScheduleConfig) -> Result<()> {
+        self.inner.update_schedule(schedule)
+    }
+
+    pub fn active_connection_count(&self) -> usize {
+        self.inner.active_streams.active_count()
+    }
+
     pub fn stop(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.inner.notify_stop();
         let _ = TcpStream::connect(self.local_addr);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -927,7 +1098,7 @@ impl PublisherHandle {
 
 impl Drop for PublisherHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.inner.notify_stop();
         let _ = TcpStream::connect(self.local_addr);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -935,10 +1106,45 @@ impl Drop for PublisherHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScheduleWaitOutcome {
+    Elapsed,
+    ScheduleUpdated,
+    Stopped,
+}
+
+fn wait_schedule_or_stop(
+    inner: &PublisherInner,
+    dur: Duration,
+    seen_gen: u64,
+) -> ScheduleWaitOutcome {
+    let deadline = Instant::now() + dur;
+    let mut guard = inner.schedule_notify.0.lock().unwrap();
+    loop {
+        if inner.stop.load(Ordering::Relaxed) {
+            return ScheduleWaitOutcome::Stopped;
+        }
+        if *guard != seen_gen {
+            return ScheduleWaitOutcome::ScheduleUpdated;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return ScheduleWaitOutcome::Elapsed;
+        }
+        let step = (deadline - now).min(Duration::from_millis(200));
+        let (next_guard, _) = inner
+            .schedule_notify
+            .1
+            .wait_timeout(guard, step)
+            .unwrap();
+        guard = next_guard;
+    }
+}
+
 fn run_publisher_loops(inner: Arc<PublisherInner>, listener: Option<TcpListener>) -> Result<()> {
     let pub_inner = Arc::clone(&inner);
     let pub_thread = thread::spawn(move || {
-        if pub_inner.cfg.schedule.publish_immediately {
+        if pub_inner.current_schedule().publish_immediately {
             let t0 = Instant::now();
             match publish_snapshot_inner(&pub_inner, None) {
                 Ok(snap) => {
@@ -963,14 +1169,18 @@ fn run_publisher_loops(inner: Arc<PublisherInner>, listener: Option<TcpListener>
         }
 
         while !pub_inner.stop.load(Ordering::Relaxed) {
-            let delay_secs = sample_next_interval_secs_os(&pub_inner.cfg.schedule);
+            let seen_gen = *pub_inner.schedule_notify.0.lock().unwrap();
+            let sched = pub_inner.current_schedule();
+            let delay_secs = sample_next_interval_secs_os(&sched);
             let target_ms = now_unix_ms().saturating_add((delay_secs * 1000.0).round() as i64);
             if let Ok(mut ws) = pub_inner.web_state.write() {
                 ws.next_snapshot_at_ms = Some(target_ms);
                 pub_inner.web_runtime.set_snapshot_state(ws.clone());
             }
-            if !sleep_interruptible(Duration::from_secs_f64(delay_secs), &pub_inner.stop) {
-                break;
+            match wait_schedule_or_stop(&pub_inner, Duration::from_secs_f64(delay_secs), seen_gen) {
+                ScheduleWaitOutcome::Stopped => break,
+                ScheduleWaitOutcome::ScheduleUpdated => continue,
+                ScheduleWaitOutcome::Elapsed => {}
             }
             let t0 = Instant::now();
             match publish_snapshot_inner(&pub_inner, None) {
@@ -998,8 +1208,14 @@ fn run_publisher_loops(inner: Arc<PublisherInner>, listener: Option<TcpListener>
 
     let gc_inner = Arc::clone(&inner);
     let gc_thread = thread::spawn(move || {
-        let sweep_secs = (gc_inner.cfg.schedule.interval_secs * 0.5).clamp(0.5, 5.0);
-        while sleep_interruptible(Duration::from_secs_f64(sweep_secs), &gc_inner.stop) {
+        while !gc_inner.stop.load(Ordering::Relaxed) {
+            let seen_gen = *gc_inner.schedule_notify.0.lock().unwrap();
+            let sched = gc_inner.current_schedule();
+            let sweep_secs = (sched.interval_secs * 0.5).clamp(0.5, 5.0);
+            match wait_schedule_or_stop(&gc_inner, Duration::from_secs_f64(sweep_secs), seen_gen) {
+                ScheduleWaitOutcome::Stopped => break,
+                ScheduleWaitOutcome::Elapsed | ScheduleWaitOutcome::ScheduleUpdated => {}
+            }
             match run_publisher_gc_inner(&gc_inner, now_unix_ms()) {
                 Ok(removed) if !removed.is_empty() => {
                     eprintln!(
@@ -1041,10 +1257,17 @@ fn run_publisher_loops(inner: Arc<PublisherInner>, listener: Option<TcpListener>
         }
     } else {
         while !inner.stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(100));
+            let seen_gen = *inner.schedule_notify.0.lock().unwrap();
+            if wait_schedule_or_stop(&inner, Duration::from_millis(200), seen_gen)
+                == ScheduleWaitOutcome::Stopped
+            {
+                break;
+            }
         }
     }
 
+    // Wake scheduler/GC threads and actively shut down all live client sockets.
+    inner.notify_stop();
     let _ = pub_thread.join();
     let _ = gc_thread.join();
     for t in client_threads {
@@ -1068,7 +1291,8 @@ fn publish_snapshot_inner(
     let subvol_id = inner
         .backend
         .create_ro_snapshot(&inner.cfg.root, &snap_path)?;
-    let ttl_secs = ttl_override_secs.unwrap_or_else(|| sample_ttl_secs_os(&inner.cfg.schedule));
+    let sched = inner.current_schedule();
+    let ttl_secs = ttl_override_secs.unwrap_or_else(|| sample_ttl_secs_os(&sched));
     let expires_at_ms = compute_expires_at_ms(created_at_ms, ttl_secs);
 
     let summary = SnapshotSummary {
@@ -1126,11 +1350,12 @@ fn publish_snapshot_inner(
 fn run_publisher_gc_inner(inner: &PublisherInner, now_ms: i64) -> Result<Vec<String>> {
     let summaries = inner.current_summaries();
     let active_leases: HashSet<String> = inner.leases.lock().unwrap().keys().cloned().collect();
-    let grace_ms = (inner.cfg.schedule.gc_grace_secs as i64).saturating_mul(1000);
+    let sched = inner.current_schedule();
+    let grace_ms = (sched.gc_grace_secs as i64).saturating_mul(1000);
     let to_expire = select_expired_for_gc(
         &summaries,
         now_ms,
-        inner.cfg.schedule.min_retain,
+        sched.min_retain,
         &HashSet::new(),
         &active_leases,
         grace_ms,
@@ -1200,6 +1425,9 @@ fn handle_publisher_tls_client(
     mut tls: SslStream<TcpStream>,
     peer_addr: SocketAddr,
 ) -> Result<()> {
+    let Some(_tcp_guard) = inner.active_streams.register(tls.get_ref()) else {
+        bail!("publisher stopped before handling connection from {peer_addr}");
+    };
     let peer_key = peer_addr.to_string();
     let _ = tls.get_ref().set_nodelay(true);
     let _ = tls.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
@@ -3009,6 +3237,8 @@ fn serve_full_streaming_sync(
         cancel.store(true, Ordering::SeqCst);
         dir_cv.notify_all();
         drop(read_req_tx);
+        drop(scan_rx);
+        drop(wire_out_rx);
         coord_res
     });
 
@@ -3182,6 +3412,8 @@ pub struct SubscriberConfig {
 
 struct SubscriberInner {
     cfg: SubscriberConfig,
+    min_retain: AtomicUsize,
+    active_streams: Arc<ActiveTcpTracker>,
     snapshots_dir: PathBuf,
     staging_path: PathBuf,
     latest_link: PathBuf,
@@ -3192,6 +3424,37 @@ struct SubscriberInner {
     stop: Arc<AtomicBool>,
     web_runtime: Arc<WebRuntimeState>,
     web_state: RwLock<SnapshotWebState>,
+}
+
+#[derive(Clone)]
+pub struct SnapshotSubscriberControl {
+    inner: Arc<SubscriberInner>,
+}
+
+impl SnapshotSubscriberControl {
+    pub fn update_min_retain(&self, min_retain: usize) {
+        let clamped = min_retain.max(1);
+        self.inner.min_retain.store(clamped, Ordering::Relaxed);
+        if let Ok(mut ws) = self.inner.web_state.write() {
+            ws.min_retain = clamped;
+            self.inner.web_runtime.set_snapshot_state(ws.clone());
+        }
+        self.inner.web_runtime.push_event(
+            "config_reload",
+            None,
+            None,
+            format!("hot-updated subscriber min_retain={clamped}"),
+        );
+    }
+
+    pub fn shutdown_and_stop(&self) -> usize {
+        self.inner.stop.store(true, Ordering::SeqCst);
+        self.inner.active_streams.shutdown_all()
+    }
+
+    pub fn active_connection_count(&self) -> usize {
+        self.inner.active_streams.active_count()
+    }
 }
 
 impl SubscriberInner {
@@ -3378,8 +3641,11 @@ impl SnapshotSubscriber {
             ..Default::default()
         };
 
+        let init_min_retain = cfg.min_retain.max(1);
         let inner = Arc::new(SubscriberInner {
             cfg,
+            min_retain: AtomicUsize::new(init_min_retain),
+            active_streams: ActiveTcpTracker::new(),
             snapshots_dir,
             staging_path,
             latest_link,
@@ -3398,6 +3664,12 @@ impl SnapshotSubscriber {
 
     pub fn web_runtime(&self) -> Arc<WebRuntimeState> {
         Arc::clone(&self.inner.web_runtime)
+    }
+
+    pub fn control(&self) -> SnapshotSubscriberControl {
+        SnapshotSubscriberControl {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub fn webui_addr(&self) -> Option<SocketAddr> {
@@ -3659,6 +3931,9 @@ fn request_snapshot_list(tls: &mut SslStream<TcpStream>) -> Result<(i64, Vec<Sna
 
 fn run_subscriber_session(inner: &SubscriberInner) -> Result<()> {
     let mut tls = connect_and_handshake(inner)?;
+    let Some(_tcp_guard) = inner.active_streams.register(tls.get_ref()) else {
+        return Ok(());
+    };
     let (mut server_now_ms, mut remote_snaps) = request_snapshot_list(&mut tls)?;
     inner.sync_web_state(Some(&remote_snaps));
 
@@ -4627,6 +4902,7 @@ fn receive_full_streaming(
 
         cancel.store(true, Ordering::SeqCst);
         drop(batch_tx);
+        drop(res_rx);
         coord_res
     });
 
@@ -5063,7 +5339,7 @@ fn run_subscriber_gc_inner(inner: &SubscriberInner, now_ms: i64) -> Result<Vec<S
     let to_expire = select_expired_for_gc(
         &summaries,
         now_ms,
-        inner.cfg.min_retain.max(1),
+        inner.min_retain.load(Ordering::Relaxed).max(1),
         &protected,
         &HashSet::new(),
         0,

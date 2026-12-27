@@ -347,6 +347,12 @@ impl WebRuntimeState {
         }
     }
 
+    pub fn set_rescan_interval_secs(&self, secs: u64) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.rescan_interval_secs = secs;
+        }
+    }
+
     pub fn set_phase(&self, phase: &str) {
         if let Ok(mut guard) = self.phase.write() {
             if guard.as_str() != phase {
@@ -1307,12 +1313,16 @@ fn handle_folder_item_route(
         }
         (Method::Put, [raw_id]) => {
             let id = percent_decode(raw_id);
-            let folder_cfg: FolderConfig = match read_json_body(request) {
+            let patch: serde_json::Value = match read_json_body(request) {
                 Ok(b) => b,
                 Err(msg) => return json_error(400, "bad_request", &msg),
             };
-            match mgr.update_folder(&id, folder_cfg) {
-                Ok(summary) => json_ok(&serde_json::json!({ "ok": true, "folder": summary })),
+            match mgr.update_folder_patch(&id, patch) {
+                Ok((summary, hot_reloaded)) => json_ok(&serde_json::json!({
+                    "ok": true,
+                    "hot_reloaded": hot_reloaded,
+                    "folder": summary
+                })),
                 Err(err) => json_error(400, "update_failed", &format!("{err:#}")),
             }
         }
