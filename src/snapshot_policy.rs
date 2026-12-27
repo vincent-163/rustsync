@@ -209,6 +209,10 @@ pub struct SnapshotSummary {
     pub total_bytes: u64,
     #[serde(default)]
     pub subvol_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub stream_digest: String,
 }
 
 /// Subscriber target snapshot selection policy.
@@ -320,6 +324,50 @@ pub fn pick_next_snapshot(
             ))
         })
         .cloned()
+}
+
+/// Select the optimal common base snapshot from `published ∩ owned_ids`
+/// (excluding `target.snapshot_id` itself):
+///
+/// 1. Prefer the closest predecessor (`created_at_ms <= target.created_at_ms`),
+///    maximizing `created_at_ms` (tie-breaking by `snapshot_id DESC`).
+/// 2. If no predecessor exists in the intersection (e.g., out-of-order fetch),
+///    pick the closest successor minimizing `|created_at_ms - target.created_at_ms|`
+///    (tie-breaking by `created_at_ms ASC`, `snapshot_id ASC`), since
+///    `BCHFS_IOC_SUBVOL_DIFF` symmetrically diffs any pair of snapshots.
+pub fn select_common_base_snapshot<'a>(
+    published: &'a [SnapshotSummary],
+    owned_ids: &HashSet<String>,
+    target: &SnapshotSummary,
+) -> Option<&'a SnapshotSummary> {
+    let common: Vec<&SnapshotSummary> = published
+        .iter()
+        .filter(|s| s.snapshot_id != target.snapshot_id && owned_ids.contains(&s.snapshot_id))
+        .collect();
+    if common.is_empty() {
+        return None;
+    }
+
+    if let Some(best_pred) = common
+        .iter()
+        .copied()
+        .filter(|s| s.created_at_ms <= target.created_at_ms)
+        .max_by(|a, b| {
+            (a.created_at_ms, a.snapshot_id.as_str()).cmp(&(b.created_at_ms, b.snapshot_id.as_str()))
+        })
+    {
+        return Some(best_pred);
+    }
+
+    common.into_iter().min_by(|a, b| {
+        let da = a.created_at_ms.abs_diff(target.created_at_ms);
+        let db = b.created_at_ms.abs_diff(target.created_at_ms);
+        (da, a.created_at_ms, a.snapshot_id.as_str()).cmp(&(
+            db,
+            b.created_at_ms,
+            b.snapshot_id.as_str(),
+        ))
+    })
 }
 
 /// Select expired snapshot IDs eligible for garbage collection.
@@ -497,6 +545,8 @@ mod tests {
             dir_count: 0,
             total_bytes: 100,
             subvol_id: 0,
+            base_snapshot_id: None,
+            stream_digest: String::new(),
         }
     }
 
@@ -710,6 +760,50 @@ mod tests {
         let exp3 = select_expired_for_gc(&snaps, 99_999, 0, &protected, &HashSet::new(), 0);
         assert!(!exp3.contains(&"s3".to_owned()));
         assert_eq!(exp3.len(), 2);
+    }
+
+    #[test]
+    fn common_base_selection_prefers_closest_predecessor_and_falls_back_to_older_or_successor() {
+        let s1 = mk_snap("s1", 1_000, 999_000);
+        let s2 = mk_snap("s2", 2_000, 50_000);
+        let s4 = mk_snap("s4", 4_000, 100_000);
+        let s5 = mk_snap("s5", 5_000, 999_000);
+
+        // Publisher has {s1, s2, s4, s5}; subscriber owns {s1, s2}. Target s4 -> picks closest pred s2.
+        let published = vec![s1.clone(), s2.clone(), s4.clone(), s5.clone()];
+        let owned: HashSet<String> = ["s1", "s2"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            select_common_base_snapshot(&published, &owned, &s4)
+                .unwrap()
+                .snapshot_id,
+            "s2"
+        );
+
+        // Suppose subscriber's local_latest s3 expired & was GC'd on publisher, while older long-TTL s1 remains on both.
+        let published_after_gc = vec![s1.clone(), s4.clone()];
+        let owned_with_expired_latest: HashSet<String> =
+            ["s1", "s3"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            select_common_base_snapshot(&published_after_gc, &owned_with_expired_latest, &s4)
+                .unwrap()
+                .snapshot_id,
+            "s1"
+        );
+
+        // Out-of-order fetch: subscriber only owns s5 (t=5000) and s6 (t=9000), fetches s4 (t=4000) -> picks closest successor s5.
+        let s6 = mk_snap("s6", 9_000, 999_000);
+        let pub_succ = vec![s4.clone(), s5.clone(), s6.clone()];
+        let owned_succ: HashSet<String> = ["s5", "s6"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            select_common_base_snapshot(&pub_succ, &owned_succ, &s4)
+                .unwrap()
+                .snapshot_id,
+            "s5"
+        );
+
+        // Disjoint sets -> None (cold full-streaming).
+        let owned_disjoint: HashSet<String> = ["sx"].into_iter().map(str::to_owned).collect();
+        assert!(select_common_base_snapshot(&published, &owned_disjoint, &s4).is_none());
     }
 
     #[test]

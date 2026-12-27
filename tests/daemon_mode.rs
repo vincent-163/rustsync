@@ -3,7 +3,10 @@ use rustsync::daemon::{
 };
 use rustsync::secret::ShareKey;
 use rustsync::snapshot_fs::{MockSnapshotFsBackend, SnapshotFsBackend, SnapshotFsBackendChoice};
-use rustsync::snapshot_node::{SnapshotSubscriber, SubscriberConfig};
+use rustsync::snapshot_manifest::SeedVerifyMode;
+use rustsync::snapshot_node::{
+    SnapshotSubscriber, SubscriberConfig, DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
+};
 use rustsync::snapshot_policy::SnapshotPickPolicy;
 use rustsync::sync_session::{random_peer_id, SyncNode};
 use std::fs;
@@ -57,8 +60,10 @@ fn default_folder(id: &str, mode: FolderMode, root: PathBuf, key: String) -> Fol
         snapshot_gc_grace_secs: Some(60),
         piece_size: Some(65536),
         publish_immediately: Some(true),
+        io_concurrency: None,
         pick_policy: None,
         seed_from: None,
+        seed_verify: None,
         reconnect_secs: None,
     }
 }
@@ -291,6 +296,8 @@ fn single_port_multiplexes_sync_server_srpeh_tls_and_snapshot_publisher() {
             min_retain: 1,
             ignore_perms: true,
             seed_from: None,
+            seed_verify: SeedVerifyMode::MtimeSize,
+            io_concurrency: DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
             web_listen: None,
             web_token: None,
         },
@@ -528,6 +535,8 @@ fn webui_multifolder_auth_isolation_and_hot_lifecycle_without_disrupting_sibling
             min_retain: 1,
             ignore_perms: true,
             seed_from: None,
+            seed_verify: SeedVerifyMode::MtimeSize,
+            io_concurrency: DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
             web_listen: None,
             web_token: None,
         },

@@ -14,10 +14,11 @@ use crate::bcachefs;
 use crate::secret::ShareKey;
 use crate::selective::SyncSelection;
 use crate::snapshot_fs::{SnapshotFsBackend, SnapshotFsBackendChoice};
-use crate::snapshot_manifest::{resolve_index_root, DEFAULT_SNAPSHOT_PIECE_SIZE};
+use crate::snapshot_manifest::{resolve_index_root, SeedVerifyMode, DEFAULT_SNAPSHOT_PIECE_SIZE};
 use crate::snapshot_node::{
     now_unix_ms, PublisherConfig, SnapshotPublisher, SnapshotPublisherDispatcher,
-    SnapshotSubscriber, SubscriberConfig,
+    SnapshotSubscriber, SubscriberConfig, DEFAULT_PUBLISHER_IO_CONCURRENCY,
+    DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
 };
 use crate::snapshot_policy::{
     parse_duration_secs, SnapshotPickPolicy, SnapshotScheduleConfig, DEFAULT_EXP_FACTOR,
@@ -178,12 +179,16 @@ pub struct FolderConfig {
     pub piece_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_immediately: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_concurrency: Option<usize>,
 
     // Snapshot subscriber fields
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_from: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_verify: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_secs: Option<u64>,
 }
@@ -502,6 +507,11 @@ fn validate_folder_fields(f: &FolderConfig, daemon: &DaemonSection) -> Result<Sh
                 crate::snapshot_manifest::validate_piece_size(ps)
                     .with_context(|| format!("folder '{}': invalid piece_size", f.id))?;
             }
+            if let Some(c) = f.io_concurrency {
+                if c == 0 || c > 128 {
+                    bail!("folder '{}': io_concurrency must be 1..=128 (got {c})", f.id);
+                }
+            }
         }
         FolderMode::SnapshotSubscriber => {
             if f.peer
@@ -522,6 +532,15 @@ fn validate_folder_fields(f: &FolderConfig, daemon: &DaemonSection) -> Result<Sh
             if let Some(fb) = f.fs_backend.as_deref() {
                 let _ = SnapshotFsBackendChoice::parse(fb)
                     .with_context(|| format!("folder '{}': invalid fs_backend", f.id))?;
+            }
+            if let Some(sv) = f.seed_verify.as_deref() {
+                let _ = SeedVerifyMode::parse(sv)
+                    .with_context(|| format!("folder '{}': invalid seed_verify", f.id))?;
+            }
+            if let Some(c) = f.io_concurrency {
+                if c == 0 || c > 128 {
+                    bail!("folder '{}': io_concurrency must be 1..=128 (got {c})", f.id);
+                }
             }
         }
     }
@@ -1637,6 +1656,9 @@ fn build_publisher_config(
         },
         fs_backend_choice,
         piece_size: f.piece_size.unwrap_or(DEFAULT_SNAPSHOT_PIECE_SIZE),
+        io_concurrency: f
+            .io_concurrency
+            .unwrap_or(DEFAULT_PUBLISHER_IO_CONCURRENCY),
         selection,
         ignore_file_path: f.ignore_file.clone(),
         ignore_perms: f.ignore_perms,
@@ -1660,6 +1682,10 @@ fn build_subscriber_config(
         Some(b) => SnapshotFsBackendChoice::parse(b)?,
         None => SnapshotFsBackendChoice::Auto,
     };
+    let seed_verify = match f.seed_verify.as_deref() {
+        Some(sv) => SeedVerifyMode::parse(sv)?,
+        None => SeedVerifyMode::MtimeSize,
+    };
     Ok(SubscriberConfig {
         target: f.root.clone(),
         address,
@@ -1671,6 +1697,10 @@ fn build_subscriber_config(
         min_retain: f.snapshot_min_retain.unwrap_or(DEFAULT_MIN_RETAIN),
         ignore_perms: f.ignore_perms,
         seed_from: f.seed_from.clone(),
+        seed_verify,
+        io_concurrency: f
+            .io_concurrency
+            .unwrap_or(DEFAULT_SUBSCRIBER_IO_CONCURRENCY),
         web_listen: None,
         web_token: None,
     })

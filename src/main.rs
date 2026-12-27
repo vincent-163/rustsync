@@ -15,9 +15,10 @@ use rustsync::secret::ShareKey;
 use rustsync::selective::SyncSelection;
 use rustsync::server::{ServerOptions, WebServer};
 use rustsync::snapshot_fs::SnapshotFsBackendChoice;
-use rustsync::snapshot_manifest::DEFAULT_SNAPSHOT_PIECE_SIZE;
+use rustsync::snapshot_manifest::{SeedVerifyMode, DEFAULT_SNAPSHOT_PIECE_SIZE};
 use rustsync::snapshot_node::{
     PublisherConfig, SnapshotPublisher, SnapshotSubscriber, SubscriberConfig,
+    DEFAULT_PUBLISHER_IO_CONCURRENCY, DEFAULT_SUBSCRIBER_IO_CONCURRENCY,
 };
 use rustsync::snapshot_policy::{
     parse_duration_secs, SnapshotPickPolicy, SnapshotScheduleConfig, DEFAULT_EXP_FACTOR,
@@ -318,6 +319,9 @@ enum Command {
         /// Piece size in bytes (4 KiB multiple, default 262144 = 256 KiB).
         #[arg(long, default_value_t = DEFAULT_SNAPSHOT_PIECE_SIZE)]
         snapshot_piece_size: u32,
+        /// Concurrent I/O worker threads for cold streaming scan & file reads (default 16).
+        #[arg(long, default_value_t = DEFAULT_PUBLISHER_IO_CONCURRENCY)]
+        io_concurrency: usize,
         /// Whether to publish an initial snapshot immediately on startup.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         publish_immediately: bool,
@@ -363,6 +367,12 @@ enum Command {
         /// Optional local directory on the same CoW filesystem to zero-copy seed from (`FICLONERANGE`).
         #[arg(long)]
         seed_from: Option<PathBuf>,
+        /// Seed verification mode for `--seed-from`: `mtime-size` (default) or `blake3`.
+        #[arg(long, default_value = "mtime-size")]
+        seed_verify: String,
+        /// Concurrent I/O worker threads for seeding and batch processing (default 8).
+        #[arg(long, default_value_t = DEFAULT_SUBSCRIBER_IO_CONCURRENCY)]
+        io_concurrency: usize,
         /// Optional embedded WebUI listen address (disabled when omitted).
         #[arg(long)]
         web_listen: Option<String>,
@@ -708,6 +718,7 @@ fn main() -> Result<()> {
             snapshot_min_retain,
             snapshot_gc_grace,
             snapshot_piece_size,
+            io_concurrency,
             publish_immediately,
             include,
             exclude,
@@ -751,6 +762,7 @@ fn main() -> Result<()> {
                 },
                 fs_backend_choice: SnapshotFsBackendChoice::parse(&snapshot_fs_backend)?,
                 piece_size: snapshot_piece_size,
+                io_concurrency,
                 selection,
                 ignore_file_path: ignore_file,
                 ignore_perms,
@@ -775,6 +787,8 @@ fn main() -> Result<()> {
             snapshot_min_retain,
             ignore_perms,
             seed_from,
+            seed_verify,
+            io_concurrency,
             web_listen,
             web_token,
         } => {
@@ -799,6 +813,8 @@ fn main() -> Result<()> {
                 min_retain: snapshot_min_retain,
                 ignore_perms,
                 seed_from,
+                seed_verify: SeedVerifyMode::parse(&seed_verify)?,
+                io_concurrency,
                 web_listen,
                 web_token: web_token
                     .filter(|v| !v.trim().is_empty())

@@ -1,45 +1,59 @@
-//! Wire protocol `rustsync-snapshot/2` over TLS-PSK (`ShareKey` mutual auth + AES-GCM).
+//! Wire protocol `rustsync-snapshot/3` over TLS-PSK (`ShareKey` mutual auth + AES-GCM).
 //!
 //! Framing:
 //!   `[u32 BE magic = 0x5253_4E50 ("RSNP")][u32 BE payload_len][u8 kind][body...]`
 //!
 //! Frame kinds:
-//!   - `1`: UTF-8 JSON `SnapshotControlMsg` (Hello, HelloAck, ListSnapshots,
-//!          SnapshotList, SnapshotListUpdate, GetManifest, ManifestStreamStart,
-//!          ManifestStreamEnd, GetPieces, Ping, Pong, Error)
-//!   - `2`: Legacy single-frame `ManifestPayload` (kept for compatibility)
-//!   - `3`: Binary `PiecesPayload` (`[u32 BE count]` x `[u32 BE path_len][path][u32 BE piece_idx][u32 BE data_len][raw_bytes]`)
-//!   - `4`: Streaming binary `ManifestChunk` (`[u32 BE snap_id_len][snap_id][u32 BE seq][u32 BE data_len][zstd_bytes]`)
-//!          Each chunk decompresses to compact binary `BinaryManifestRecord` entries
-//!          (raw 32-byte SHA-256 + raw 20-byte×N piece SHA-1 digests), capped at ~4 MiB
-//!          raw per chunk so multi-million-file manifests stream with bounded RAM.
+//!   - `1`: UTF-8 JSON `SnapshotControlMsg`
+//!          (`Hello`, `HelloAck`, `ListSnapshots`, `SnapshotList`, `SnapshotListUpdate`,
+//!           `SyncSnapshot`, `SyncIdentical`, `SyncStart`, `NeedFiles`, `SyncEnd`,
+//!           `Ping`, `Pong`, `Error`)
+//!   - `5`: Binary `FullBatchMeta` (zstd-compressed dir + file metadata batch for
+//!          full-streaming cold sync)
+//!   - `6`: Binary `SmallFilesBatch` (zstd-compressed packed small files up to ~4 MiB)
+//!   - `7`: Binary `LargeFileChunk` (raw streaming 1–4 MiB chunk with trailing 32B
+//!          BLAKE3 on `LAST` chunk)
+//!   - `8`: Binary `IncrDeletesAndDirs` (zstd-compressed incremental deletions & dirs)
+//!   - `9`: Binary `PatchFileExtents` (raw dirty extent ranges `DATA` / `HOLE` for
+//!          in-place CoW patching on RW staging subvolume)
+//!
+//! Also provides `NonBlockingFrameConn`, a single-owner `poll(2)`-driven full-duplex
+//! multiplexer over `SslStream<TcpStream>` supporting sliding-window pipelining
+//! without TCP deadlocks or OpenSSL cross-thread hazards.
 
 use crate::snapshot_policy::SnapshotSummary;
 use anyhow::{bail, Context, Result};
+use openssl::ssl::SslStream;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
 
-pub const SNAPSHOT_PROTOCOL_VERSION: &str = "rustsync-snapshot/2";
+pub const SNAPSHOT_PROTOCOL_VERSION: &str = "rustsync-snapshot/3";
 pub const SNAPSHOT_FRAME_MAGIC: u32 = 0x5253_4E50; // "RSNP"
 pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 64 * 1024 * 1024;
-/// Target raw uncompressed size per streaming manifest/delta chunk (~4 MiB).
-pub const TARGET_MANIFEST_CHUNK_RAW_BYTES: usize = 4 * 1024 * 1024;
-/// Safe upper bound when decompressing a single manifest/delta chunk.
-pub const MAX_MANIFEST_CHUNK_DECOMP_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum pieces embedded in a single binary file record (100,000 × 20 B = 2 MiB);
-/// larger files emit `FilePiecesCont` continuation records so no chunk exceeds ~4 MiB.
-pub const MAX_PIECES_PER_BINARY_RECORD: usize = 100_000;
+pub const MAX_DECOMPRESSED_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Files <= 256 KiB are packed into `SmallFilesBatch` frames (up to 4 MiB raw)
+/// to eliminate per-file RTT overhead.
+pub const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
+pub const SMALL_FILES_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
+/// Streaming chunk size for large files and huge dirty extent ranges (2 MiB).
+pub const LARGE_FILE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+pub const CHUNK_FLAG_FIRST: u8 = 1 << 0;
+pub const CHUNK_FLAG_LAST: u8 = 1 << 1;
+
+pub const EXTENT_PATCH_DATA: u8 = 0;
+pub const EXTENT_PATCH_HOLE: u8 = 1;
 
 const FRAME_KIND_CONTROL: u8 = 1;
-const FRAME_KIND_MANIFEST: u8 = 2;
-const FRAME_KIND_PIECES: u8 = 3;
-const FRAME_KIND_MANIFEST_CHUNK: u8 = 4;
-
-const REC_TAG_ADD_MOD_DIR: u8 = 1;
-const REC_TAG_REMOVE_DIR: u8 = 2;
-const REC_TAG_ADD_MOD_FILE: u8 = 3;
-const REC_TAG_REMOVE_FILE: u8 = 4;
-const REC_TAG_FILE_PIECES_CONT: u8 = 5;
+const FRAME_KIND_FULL_BATCH_META: u8 = 5;
+const FRAME_KIND_SMALL_FILES_BATCH: u8 = 6;
+const FRAME_KIND_LARGE_FILE_CHUNK: u8 = 7;
+const FRAME_KIND_INCR_DELETES_DIRS: u8 = 8;
+const FRAME_KIND_PATCH_FILE_EXTENTS: u8 = 9;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,19 +63,6 @@ pub enum SnapshotErrorCode {
     ProtocolMismatch,
     ShareMismatch,
     InternalError,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct PieceRequest {
-    pub path: String,
-    pub piece_index: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PieceData {
-    pub path: String,
-    pub piece_index: u32,
-    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,39 +92,63 @@ pub enum SnapshotControlMsg {
         server_now_ms: i64,
         snapshots: Vec<SnapshotSummary>,
     },
-    GetManifest {
-        snapshot_id: String,
-        base_snapshot_id: Option<String>,
+    /// Subscriber requests synchronization of `target_snapshot_id`, advertising
+    /// ALL locally owned snapshot IDs so publisher can select the nearest
+    /// common ancestor (`published_on_disk ∩ owned_snapshot_ids`).
+    SyncSnapshot {
+        target_snapshot_id: String,
+        owned_snapshot_ids: Vec<String>,
+        seed_verify: String,
+        ignore_perms: bool,
+        max_batch_entries: u32,
+        max_batch_bytes: u64,
     },
-    /// Begins a chunked binary manifest or delta stream (`rustsync-snapshot/2`).
-    ManifestStreamStart {
-        snapshot_id: String,
-        base_snapshot_id: Option<String>,
-        is_delta: bool,
+    /// Zero-change fast path: target snapshot is identical to `base_snapshot_id`
+    /// under active filter rules -> subscriber performs O(1) RO CoW snapshot.
+    SyncIdentical {
+        target_snapshot_id: String,
+        base_snapshot_id: String,
         created_at_ms: i64,
         expires_at_ms: i64,
         ttl_secs: f64,
-        piece_size: u32,
+    },
+    /// Begins either a `full-streaming` or `incremental-subvol-diff` /
+    /// `incremental-tree-diff` stream.
+    SyncStart {
+        target_snapshot_id: String,
+        base_snapshot_id: Option<String>,
+        mode: String,
+        created_at_ms: i64,
+        expires_at_ms: i64,
+        ttl_secs: f64,
         ignore_perms: bool,
-        root_hash: String,
-        file_count: u64,
-        dir_count: u64,
+    },
+    /// Subscriber response to a `FullBatchMeta` batch: empty `indices` means all
+    /// files in `batch_id` were satisfied locally (xattr resume or `--seed-from`).
+    NeedFiles {
+        batch_id: u32,
+        indices: Vec<u32>,
+    },
+    /// Final stream commitment carrying the deterministic BLAKE3 stream digest
+    /// and summary counters.
+    SyncEnd {
+        target_snapshot_id: String,
+        stream_blake3: String,
+        files_changed: u64,
+        dirs_changed: u64,
+        files_removed: u64,
+        dirs_removed: u64,
+        bytes_sent: u64,
+        total_files: u64,
+        total_dirs: u64,
         total_bytes: u64,
-    },
-    /// Terminates a chunked binary manifest or delta stream.
-    ManifestStreamEnd {
-        snapshot_id: String,
-        chunk_count: u32,
-    },
-    GetPieces {
-        snapshot_id: String,
-        reqs: Vec<PieceRequest>,
     },
     Ping {
         seq: u64,
-        /// Optional snapshot ID whose transfer/seeding lease the subscriber wants renewed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease_snapshot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_lease_snapshot_id: Option<String>,
     },
     Pong {
         seq: u64,
@@ -135,538 +160,825 @@ pub enum SnapshotControlMsg {
     },
 }
 
+// ============================================================================
+// Compact Binary Payloads
+// ============================================================================
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchDirMeta {
+    pub path: String,
+    pub mode: u32,
+    pub mtime_ns: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchFileMeta {
+    pub path: String,
+    pub size: u64,
+    pub mode: u32,
+    pub mtime_ns: i64,
+    pub blake3: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FullBatchMetaPayload {
+    pub batch_id: u32,
+    pub dirs: Vec<BatchDirMeta>,
+    pub files: Vec<BatchFileMeta>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmallFileItem {
+    pub file_index: u32,
+    pub path: String,
+    pub mode: u32,
+    pub mtime_ns: i64,
+    pub blake3: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmallFilesBatchPayload {
+    pub batch_id: u32,
+    pub items: Vec<SmallFileItem>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LargeFileChunkPayload {
+    pub batch_id: u32,
+    pub file_index: u32,
+    pub flags: u8,
+    pub path: String,
+    pub total_size: u64,
+    pub mode: u32,
+    pub mtime_ns: i64,
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub file_blake3: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncrDeletesAndDirsPayload {
+    pub removed_files: Vec<String>,
+    pub removed_dirs: Vec<String>,
+    pub dirs: Vec<BatchDirMeta>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtentPatchRange {
+    pub kind: u8,
+    pub offset: u64,
+    pub len: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatchFileExtentsPayload {
+    pub flags: u8,
+    pub path: String,
+    pub final_size: u64,
+    pub mode: u32,
+    pub mtime_ns: i64,
+    pub ranges: Vec<ExtentPatchRange>,
+}
+
 #[derive(Clone, Debug)]
 pub enum SnapshotFrame {
     Control(SnapshotControlMsg),
-    Manifest {
-        snapshot_id: String,
-        is_delta: bool,
-        zstd_data: Vec<u8>,
-    },
-    ManifestChunk {
-        snapshot_id: String,
-        seq: u32,
-        zstd_data: Vec<u8>,
-    },
-    Pieces {
-        pieces: Vec<PieceData>,
-    },
+    FullBatchMeta(FullBatchMetaPayload),
+    SmallFilesBatch(SmallFilesBatchPayload),
+    LargeFileChunk(LargeFileChunkPayload),
+    IncrDeletesAndDirs(IncrDeletesAndDirsPayload),
+    PatchFileExtents(PatchFileExtentsPayload),
 }
 
-/// Compact binary manifest/delta entry (used both on the wire inside
-/// `ManifestChunk` frames and inside SQLite `snapshot_deltas`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum BinaryManifestRecord {
-    AddOrModDir {
-        path: String,
-        mode: u32,
-        mtime_ns: i64,
-    },
-    RemoveDir {
-        path: String,
-    },
-    AddOrModFile {
-        path: String,
-        size: u64,
-        mode: u32,
-        mtime_ns: i64,
-        sha256: [u8; 32],
-        total_pieces: u32,
-        /// Raw `20 * chunk_pieces` SHA-1 bytes for pieces `[0..chunk_pieces)`.
-        piece_hashes: Vec<u8>,
-    },
-    RemoveFile {
-        path: String,
-    },
-    /// Continuation of piece hashes for a file exceeding `MAX_PIECES_PER_BINARY_RECORD`.
-    FilePiecesCont {
-        path: String,
-        offset_piece: u32,
-        /// Raw `20 * chunk_pieces` SHA-1 bytes for pieces `[offset_piece..offset_piece+chunk_pieces)`.
-        piece_hashes: Vec<u8>,
-    },
+// ============================================================================
+// Canonical Binary Encoding / Decoding
+// ============================================================================
+
+/// Encode `FullBatchMetaPayload` to canonical uncompressed bytes (used both
+/// before zstd compression and for deterministic `meta_hasher` stream digesting).
+pub fn encode_full_batch_raw(p: &FullBatchMetaPayload) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + p.dirs.len() * 48 + p.files.len() * 96);
+    out.extend_from_slice(&p.batch_id.to_be_bytes());
+    out.extend_from_slice(&(p.dirs.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(p.files.len() as u32).to_be_bytes());
+    for d in &p.dirs {
+        let pb = d.path.as_bytes();
+        out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
+        out.extend_from_slice(pb);
+        out.extend_from_slice(&d.mode.to_be_bytes());
+        out.extend_from_slice(&d.mtime_ns.to_be_bytes());
+    }
+    for f in &p.files {
+        let pb = f.path.as_bytes();
+        out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
+        out.extend_from_slice(pb);
+        out.extend_from_slice(&f.size.to_be_bytes());
+        out.extend_from_slice(&f.mode.to_be_bytes());
+        out.extend_from_slice(&f.mtime_ns.to_be_bytes());
+        if let Some(h) = &f.blake3 {
+            out.push(1);
+            out.extend_from_slice(h);
+        } else {
+            out.push(0);
+        }
+    }
+    out
 }
 
-pub fn encode_binary_record(out: &mut Vec<u8>, rec: &BinaryManifestRecord) {
-    match rec {
-        BinaryManifestRecord::AddOrModDir {
+pub fn decode_full_batch_raw(mut data: &[u8]) -> Result<FullBatchMetaPayload> {
+    let batch_id = take_u32(&mut data)?;
+    let dir_cnt = take_u32(&mut data)? as usize;
+    let file_cnt = take_u32(&mut data)? as usize;
+    let mut dirs = Vec::with_capacity(dir_cnt.min(65536));
+    for _ in 0..dir_cnt {
+        let plen = take_u32(&mut data)? as usize;
+        let path = String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+            .context("invalid UTF-8 dir path")?;
+        let mode = take_u32(&mut data)?;
+        let mtime_ns = take_i64(&mut data)?;
+        dirs.push(BatchDirMeta {
             path,
             mode,
             mtime_ns,
-        } => {
-            let pb = path.as_bytes();
-            out.push(REC_TAG_ADD_MOD_DIR);
-            out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
-            out.extend_from_slice(pb);
-            out.extend_from_slice(&mode.to_be_bytes());
-            out.extend_from_slice(&mtime_ns.to_be_bytes());
-        }
-        BinaryManifestRecord::RemoveDir { path } => {
-            let pb = path.as_bytes();
-            out.push(REC_TAG_REMOVE_DIR);
-            out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
-            out.extend_from_slice(pb);
-        }
-        BinaryManifestRecord::AddOrModFile {
+        });
+    }
+    let mut files = Vec::with_capacity(file_cnt.min(65536));
+    for _ in 0..file_cnt {
+        let plen = take_u32(&mut data)? as usize;
+        let path = String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+            .context("invalid UTF-8 file path")?;
+        let size = take_u64(&mut data)?;
+        let mode = take_u32(&mut data)?;
+        let mtime_ns = take_i64(&mut data)?;
+        let has_hash = take_u8(&mut data)?;
+        let blake3 = if has_hash != 0 {
+            let mut h = [0_u8; 32];
+            h.copy_from_slice(take_bytes(&mut data, 32)?);
+            Some(h)
+        } else {
+            None
+        };
+        files.push(BatchFileMeta {
             path,
             size,
             mode,
             mtime_ns,
-            sha256,
-            total_pieces,
-            piece_hashes,
-        } => {
-            let pb = path.as_bytes();
-            let chunk_pieces = (piece_hashes.len() / 20) as u32;
-            out.push(REC_TAG_ADD_MOD_FILE);
-            out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
-            out.extend_from_slice(pb);
-            out.extend_from_slice(&size.to_be_bytes());
-            out.extend_from_slice(&mode.to_be_bytes());
-            out.extend_from_slice(&mtime_ns.to_be_bytes());
-            out.extend_from_slice(sha256);
-            out.extend_from_slice(&total_pieces.to_be_bytes());
-            out.extend_from_slice(&chunk_pieces.to_be_bytes());
-            out.extend_from_slice(&piece_hashes[..(chunk_pieces as usize) * 20]);
-        }
-        BinaryManifestRecord::RemoveFile { path } => {
-            let pb = path.as_bytes();
-            out.push(REC_TAG_REMOVE_FILE);
-            out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
-            out.extend_from_slice(pb);
-        }
-        BinaryManifestRecord::FilePiecesCont {
-            path,
-            offset_piece,
-            piece_hashes,
-        } => {
-            let pb = path.as_bytes();
-            let chunk_pieces = (piece_hashes.len() / 20) as u32;
-            out.push(REC_TAG_FILE_PIECES_CONT);
-            out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
-            out.extend_from_slice(pb);
-            out.extend_from_slice(&offset_piece.to_be_bytes());
-            out.extend_from_slice(&chunk_pieces.to_be_bytes());
-            out.extend_from_slice(&piece_hashes[..(chunk_pieces as usize) * 20]);
-        }
+            blake3,
+        });
     }
+    if !data.is_empty() {
+        bail!("trailing {} bytes in FullBatchMeta", data.len());
+    }
+    Ok(FullBatchMetaPayload {
+        batch_id,
+        dirs,
+        files,
+    })
 }
 
-/// Encode a file entry into one or more `BinaryManifestRecord`s (splitting piece
-/// hashes automatically if `piece_hashes` exceeds `MAX_PIECES_PER_BINARY_RECORD`),
-/// flushing chunks via `emit_chunk` whenever `buf.len() >= chunk_target_bytes`.
-#[allow(clippy::too_many_arguments)]
-pub fn push_file_into_chunks<F>(
-    buf: &mut Vec<u8>,
-    chunk_target_bytes: usize,
-    path: &str,
-    size: u64,
-    mode: u32,
-    mtime_ns: i64,
-    sha256: [u8; 32],
-    piece_hashes_raw: &[u8],
-    emit_chunk: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&[u8]) -> Result<()>,
-{
-    if piece_hashes_raw.len() % 20 != 0 {
-        bail!(
-            "corrupt piece_hashes_raw length {} for '{}'",
-            piece_hashes_raw.len(),
-            path
-        );
+fn encode_small_files_raw(p: &SmallFilesBatchPayload) -> Vec<u8> {
+    let total_data: usize = p.items.iter().map(|i| i.data.len() + i.path.len() + 64).sum();
+    let mut out = Vec::with_capacity(8 + total_data);
+    out.extend_from_slice(&p.batch_id.to_be_bytes());
+    out.extend_from_slice(&(p.items.len() as u32).to_be_bytes());
+    for item in &p.items {
+        let pb = item.path.as_bytes();
+        out.extend_from_slice(&item.file_index.to_be_bytes());
+        out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
+        out.extend_from_slice(pb);
+        out.extend_from_slice(&(item.data.len() as u64).to_be_bytes());
+        out.extend_from_slice(&item.mode.to_be_bytes());
+        out.extend_from_slice(&item.mtime_ns.to_be_bytes());
+        out.extend_from_slice(&item.blake3);
+        out.extend_from_slice(&item.data);
     }
-    let total_pieces = piece_hashes_raw.len() / 20;
-    let first_pieces = total_pieces.min(MAX_PIECES_PER_BINARY_RECORD);
-    let first_bytes = first_pieces * 20;
+    out
+}
 
-    if !buf.is_empty() && buf.len() + 64 + path.len() + first_bytes > chunk_target_bytes {
-        emit_chunk(buf)?;
-        buf.clear();
-    }
-
-    encode_binary_record(
-        buf,
-        &BinaryManifestRecord::AddOrModFile {
-            path: path.to_owned(),
-            size,
+fn decode_small_files_raw(mut data: &[u8]) -> Result<SmallFilesBatchPayload> {
+    let batch_id = take_u32(&mut data)?;
+    let count = take_u32(&mut data)? as usize;
+    let mut items = Vec::with_capacity(count.min(65536));
+    for _ in 0..count {
+        let file_index = take_u32(&mut data)?;
+        let plen = take_u32(&mut data)? as usize;
+        let path = String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+            .context("invalid UTF-8 small file path")?;
+        let dlen = take_u64(&mut data)? as usize;
+        let mode = take_u32(&mut data)?;
+        let mtime_ns = take_i64(&mut data)?;
+        let mut blake3 = [0_u8; 32];
+        blake3.copy_from_slice(take_bytes(&mut data, 32)?);
+        let bytes = take_bytes(&mut data, dlen)?.to_vec();
+        items.push(SmallFileItem {
+            file_index,
+            path,
             mode,
             mtime_ns,
-            sha256,
-            total_pieces: total_pieces as u32,
-            piece_hashes: piece_hashes_raw[..first_bytes].to_vec(),
-        },
+            blake3,
+            data: bytes,
+        });
+    }
+    if !data.is_empty() {
+        bail!("trailing {} bytes in SmallFilesBatch", data.len());
+    }
+    Ok(SmallFilesBatchPayload { batch_id, items })
+}
+
+fn encode_large_chunk(p: &LargeFileChunkPayload) -> Result<Vec<u8>> {
+    let pb = p.path.as_bytes();
+    let mut out = Vec::with_capacity(64 + pb.len() + p.data.len() + 32);
+    out.extend_from_slice(&p.batch_id.to_be_bytes());
+    out.extend_from_slice(&p.file_index.to_be_bytes());
+    out.push(p.flags);
+    out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
+    out.extend_from_slice(pb);
+    out.extend_from_slice(&p.total_size.to_be_bytes());
+    out.extend_from_slice(&p.mode.to_be_bytes());
+    out.extend_from_slice(&p.mtime_ns.to_be_bytes());
+    out.extend_from_slice(&p.offset.to_be_bytes());
+    out.extend_from_slice(&(p.data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&p.data);
+    if (p.flags & CHUNK_FLAG_LAST) != 0 {
+        let h = p
+            .file_blake3
+            .context("LargeFileChunk with LAST flag missing file_blake3")?;
+        out.extend_from_slice(&h);
+    }
+    Ok(out)
+}
+
+fn decode_large_chunk(mut data: &[u8]) -> Result<LargeFileChunkPayload> {
+    let batch_id = take_u32(&mut data)?;
+    let file_index = take_u32(&mut data)?;
+    let flags = take_u8(&mut data)?;
+    let plen = take_u32(&mut data)? as usize;
+    let path = String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+        .context("invalid UTF-8 large chunk path")?;
+    let total_size = take_u64(&mut data)?;
+    let mode = take_u32(&mut data)?;
+    let mtime_ns = take_i64(&mut data)?;
+    let offset = take_u64(&mut data)?;
+    let dlen = take_u32(&mut data)? as usize;
+    let bytes = take_bytes(&mut data, dlen)?.to_vec();
+    let file_blake3 = if (flags & CHUNK_FLAG_LAST) != 0 {
+        let mut h = [0_u8; 32];
+        h.copy_from_slice(take_bytes(&mut data, 32)?);
+        Some(h)
+    } else {
+        None
+    };
+    if !data.is_empty() {
+        bail!("trailing {} bytes in LargeFileChunk", data.len());
+    }
+    Ok(LargeFileChunkPayload {
+        batch_id,
+        file_index,
+        flags,
+        path,
+        total_size,
+        mode,
+        mtime_ns,
+        offset,
+        data: bytes,
+        file_blake3,
+    })
+}
+
+fn encode_incr_deletes_dirs_raw(p: &IncrDeletesAndDirsPayload) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        16 + p.removed_files.len() * 48 + p.removed_dirs.len() * 48 + p.dirs.len() * 64,
     );
-    if buf.len() >= chunk_target_bytes {
-        emit_chunk(buf)?;
-        buf.clear();
+    out.extend_from_slice(&(p.removed_files.len() as u32).to_be_bytes());
+    for rf in &p.removed_files {
+        let b = rf.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(b);
     }
-
-    let mut piece_offset = first_pieces;
-    while piece_offset < total_pieces {
-        let take = (total_pieces - piece_offset).min(MAX_PIECES_PER_BINARY_RECORD);
-        let byte_start = piece_offset * 20;
-        let byte_end = byte_start + take * 20;
-        if !buf.is_empty() && buf.len() + 24 + path.len() + (byte_end - byte_start) > chunk_target_bytes {
-            emit_chunk(buf)?;
-            buf.clear();
-        }
-        encode_binary_record(
-            buf,
-            &BinaryManifestRecord::FilePiecesCont {
-                path: path.to_owned(),
-                offset_piece: piece_offset as u32,
-                piece_hashes: piece_hashes_raw[byte_start..byte_end].to_vec(),
-            },
-        );
-        if buf.len() >= chunk_target_bytes {
-            emit_chunk(buf)?;
-            buf.clear();
-        }
-        piece_offset += take;
+    out.extend_from_slice(&(p.removed_dirs.len() as u32).to_be_bytes());
+    for rd in &p.removed_dirs {
+        let b = rd.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(b);
     }
-    Ok(())
+    out.extend_from_slice(&(p.dirs.len() as u32).to_be_bytes());
+    for d in &p.dirs {
+        let b = d.path.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(b);
+        out.extend_from_slice(&d.mode.to_be_bytes());
+        out.extend_from_slice(&d.mtime_ns.to_be_bytes());
+    }
+    out
 }
 
-pub fn decode_binary_records(mut data: &[u8]) -> Result<Vec<BinaryManifestRecord>> {
-    let mut out = Vec::new();
-    while !data.is_empty() {
-        let tag = data[0];
-        data = &data[1..];
-        match tag {
-            REC_TAG_ADD_MOD_DIR => {
-                let path_len = take_u32(&mut data)? as usize;
-                let path = String::from_utf8(take_bytes(&mut data, path_len)?.to_vec())
-                    .context("invalid UTF-8 dir path")?;
-                let mode = take_u32(&mut data)?;
-                let mtime_ns = take_i64(&mut data)?;
-                out.push(BinaryManifestRecord::AddOrModDir {
-                    path,
-                    mode,
-                    mtime_ns,
-                });
+fn decode_incr_deletes_dirs_raw(mut data: &[u8]) -> Result<IncrDeletesAndDirsPayload> {
+    let rf_cnt = take_u32(&mut data)? as usize;
+    let mut removed_files = Vec::with_capacity(rf_cnt.min(65536));
+    for _ in 0..rf_cnt {
+        let plen = take_u32(&mut data)? as usize;
+        removed_files.push(
+            String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+                .context("invalid UTF-8 removed file path")?,
+        );
+    }
+    let rd_cnt = take_u32(&mut data)? as usize;
+    let mut removed_dirs = Vec::with_capacity(rd_cnt.min(65536));
+    for _ in 0..rd_cnt {
+        let plen = take_u32(&mut data)? as usize;
+        removed_dirs.push(
+            String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+                .context("invalid UTF-8 removed dir path")?,
+        );
+    }
+    let d_cnt = take_u32(&mut data)? as usize;
+    let mut dirs = Vec::with_capacity(d_cnt.min(65536));
+    for _ in 0..d_cnt {
+        let plen = take_u32(&mut data)? as usize;
+        let path = String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+            .context("invalid UTF-8 incr dir path")?;
+        let mode = take_u32(&mut data)?;
+        let mtime_ns = take_i64(&mut data)?;
+        dirs.push(BatchDirMeta {
+            path,
+            mode,
+            mtime_ns,
+        });
+    }
+    if !data.is_empty() {
+        bail!("trailing {} bytes in IncrDeletesAndDirs", data.len());
+    }
+    Ok(IncrDeletesAndDirsPayload {
+        removed_files,
+        removed_dirs,
+        dirs,
+    })
+}
+
+fn encode_patch_extents(p: &PatchFileExtentsPayload) -> Result<Vec<u8>> {
+    let pb = p.path.as_bytes();
+    let data_total: usize = p.ranges.iter().map(|r| 17 + r.data.len()).sum();
+    let mut out = Vec::with_capacity(32 + pb.len() + data_total);
+    out.push(p.flags);
+    out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
+    out.extend_from_slice(pb);
+    out.extend_from_slice(&p.final_size.to_be_bytes());
+    out.extend_from_slice(&p.mode.to_be_bytes());
+    out.extend_from_slice(&p.mtime_ns.to_be_bytes());
+    out.extend_from_slice(&(p.ranges.len() as u32).to_be_bytes());
+    for r in &p.ranges {
+        out.push(r.kind);
+        out.extend_from_slice(&r.offset.to_be_bytes());
+        out.extend_from_slice(&r.len.to_be_bytes());
+        if r.kind == EXTENT_PATCH_DATA {
+            if r.data.len() as u64 != r.len {
+                bail!(
+                    "extent DATA length mismatch: len={} data.len()={}",
+                    r.len,
+                    r.data.len()
+                );
             }
-            REC_TAG_REMOVE_DIR => {
-                let path_len = take_u32(&mut data)? as usize;
-                let path = String::from_utf8(take_bytes(&mut data, path_len)?.to_vec())
-                    .context("invalid UTF-8 removed dir path")?;
-                out.push(BinaryManifestRecord::RemoveDir { path });
-            }
-            REC_TAG_ADD_MOD_FILE => {
-                let path_len = take_u32(&mut data)? as usize;
-                let path = String::from_utf8(take_bytes(&mut data, path_len)?.to_vec())
-                    .context("invalid UTF-8 file path")?;
-                let size = take_u64(&mut data)?;
-                let mode = take_u32(&mut data)?;
-                let mtime_ns = take_i64(&mut data)?;
-                let sha_bytes = take_bytes(&mut data, 32)?;
-                let mut sha256 = [0_u8; 32];
-                sha256.copy_from_slice(sha_bytes);
-                let total_pieces = take_u32(&mut data)?;
-                let chunk_pieces = take_u32(&mut data)? as usize;
-                let ph_len = chunk_pieces
-                    .checked_mul(20)
-                    .context("piece count overflow")?;
-                let piece_hashes = take_bytes(&mut data, ph_len)?.to_vec();
-                out.push(BinaryManifestRecord::AddOrModFile {
-                    path,
-                    size,
-                    mode,
-                    mtime_ns,
-                    sha256,
-                    total_pieces,
-                    piece_hashes,
-                });
-            }
-            REC_TAG_REMOVE_FILE => {
-                let path_len = take_u32(&mut data)? as usize;
-                let path = String::from_utf8(take_bytes(&mut data, path_len)?.to_vec())
-                    .context("invalid UTF-8 removed file path")?;
-                out.push(BinaryManifestRecord::RemoveFile { path });
-            }
-            REC_TAG_FILE_PIECES_CONT => {
-                let path_len = take_u32(&mut data)? as usize;
-                let path = String::from_utf8(take_bytes(&mut data, path_len)?.to_vec())
-                    .context("invalid UTF-8 piece continuation path")?;
-                let offset_piece = take_u32(&mut data)?;
-                let chunk_pieces = take_u32(&mut data)? as usize;
-                let ph_len = chunk_pieces
-                    .checked_mul(20)
-                    .context("piece continuation overflow")?;
-                let piece_hashes = take_bytes(&mut data, ph_len)?.to_vec();
-                out.push(BinaryManifestRecord::FilePiecesCont {
-                    path,
-                    offset_piece,
-                    piece_hashes,
-                });
-            }
-            other => bail!("unknown binary manifest record tag {other}"),
+            out.extend_from_slice(&r.data);
         }
     }
     Ok(out)
 }
 
-/// Write a framed snapshot protocol message to `stream` and flush.
-pub fn write_frame<W: Write>(stream: &mut W, frame: &SnapshotFrame) -> Result<()> {
-    let payload = encode_frame_payload(frame)?;
-    if payload.len() > MAX_SNAPSHOT_FRAME_BYTES {
+fn decode_patch_extents(mut data: &[u8]) -> Result<PatchFileExtentsPayload> {
+    let flags = take_u8(&mut data)?;
+    let plen = take_u32(&mut data)? as usize;
+    let path = String::from_utf8(take_bytes(&mut data, plen)?.to_vec())
+        .context("invalid UTF-8 patch extents path")?;
+    let final_size = take_u64(&mut data)?;
+    let mode = take_u32(&mut data)?;
+    let mtime_ns = take_i64(&mut data)?;
+    let r_cnt = take_u32(&mut data)? as usize;
+    let mut ranges = Vec::with_capacity(r_cnt.min(4096));
+    for _ in 0..r_cnt {
+        let kind = take_u8(&mut data)?;
+        let offset = take_u64(&mut data)?;
+        let len = take_u64(&mut data)?;
+        let bytes = if kind == EXTENT_PATCH_DATA {
+            take_bytes(&mut data, len as usize)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        ranges.push(ExtentPatchRange {
+            kind,
+            offset,
+            len,
+            data: bytes,
+        });
+    }
+    if !data.is_empty() {
+        bail!("trailing {} bytes in PatchFileExtents", data.len());
+    }
+    Ok(PatchFileExtentsPayload {
+        flags,
+        path,
+        final_size,
+        mode,
+        mtime_ns,
+        ranges,
+    })
+}
+
+fn zstd_decompress_bounded(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut decoder = zstd::stream::Decoder::new(compressed).context("init zstd decoder")?;
+    let mut out = Vec::new();
+    let mut limited = (&mut decoder).take((limit + 1) as u64);
+    limited.read_to_end(&mut out)?;
+    if out.len() > limit {
+        bail!("decompressed frame payload exceeds limit ({limit} bytes)");
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Wire Frame Encode / Decode
+// ============================================================================
+
+pub fn encode_frame_bytes(frame: &SnapshotFrame) -> Result<Vec<u8>> {
+    let (kind, body): (u8, Vec<u8>) = match frame {
+        SnapshotFrame::Control(msg) => (FRAME_KIND_CONTROL, serde_json::to_vec(msg)?),
+        SnapshotFrame::FullBatchMeta(p) => {
+            let raw = encode_full_batch_raw(p);
+            let comp = zstd::bulk::compress(&raw, 1).context("zstd compress FullBatchMeta")?;
+            (FRAME_KIND_FULL_BATCH_META, comp)
+        }
+        SnapshotFrame::SmallFilesBatch(p) => {
+            let raw = encode_small_files_raw(p);
+            let comp = zstd::bulk::compress(&raw, 1).context("zstd compress SmallFilesBatch")?;
+            (FRAME_KIND_SMALL_FILES_BATCH, comp)
+        }
+        SnapshotFrame::LargeFileChunk(p) => (FRAME_KIND_LARGE_FILE_CHUNK, encode_large_chunk(p)?),
+        SnapshotFrame::IncrDeletesAndDirs(p) => {
+            let raw = encode_incr_deletes_dirs_raw(p);
+            let comp =
+                zstd::bulk::compress(&raw, 1).context("zstd compress IncrDeletesAndDirs")?;
+            (FRAME_KIND_INCR_DELETES_DIRS, comp)
+        }
+        SnapshotFrame::PatchFileExtents(p) => {
+            (FRAME_KIND_PATCH_FILE_EXTENTS, encode_patch_extents(p)?)
+        }
+    };
+
+    let payload_len = 1 + body.len();
+    if payload_len > MAX_SNAPSHOT_FRAME_BYTES {
         bail!(
-            "snapshot frame payload {} exceeds limit {}",
-            payload.len(),
+            "outbound snapshot frame exceeds limit: {} > {}",
+            payload_len,
             MAX_SNAPSHOT_FRAME_BYTES
         );
     }
-    let mut header = [0_u8; 8];
-    header[0..4].copy_from_slice(&SNAPSHOT_FRAME_MAGIC.to_be_bytes());
-    header[4..8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    stream.write_all(&header).context("write snapshot frame header")?;
-    stream.write_all(&payload).context("write snapshot frame payload")?;
-    stream.flush().context("flush snapshot frame")?;
-    Ok(())
+    let mut wire = Vec::with_capacity(8 + payload_len);
+    wire.extend_from_slice(&SNAPSHOT_FRAME_MAGIC.to_be_bytes());
+    wire.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    wire.push(kind);
+    wire.extend_from_slice(&body);
+    Ok(wire)
 }
 
-/// Read the next framed snapshot protocol message.
-///
-/// Returns `Ok(None)` if the socket timed out / returned `WouldBlock` **before**
-/// any byte of the frame header was consumed (safe idle boundary for checking
-/// server push notifications or keep-alive timers). Returns `Err` on EOF or
-/// protocol corruption.
-pub fn try_read_frame<R: Read>(stream: &mut R) -> Result<Option<SnapshotFrame>> {
-    let mut header = [0_u8; 8];
-    let first = match stream.read(&mut header[..1]) {
-        Ok(0) => bail!("peer closed snapshot stream (EOF)"),
-        Ok(n) => n,
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(err) => return Err(err).context("read snapshot frame header byte"),
-    };
-    read_exact_retry_timeout(stream, &mut header[first..])
-        .context("read rest of snapshot frame header")?;
-    let magic = u32::from_be_bytes(header[0..4].try_into().unwrap());
-    if magic != SNAPSHOT_FRAME_MAGIC {
-        bail!("invalid snapshot frame magic 0x{magic:08x}");
+pub fn decode_frame_payload(payload: &[u8]) -> Result<SnapshotFrame> {
+    if payload.is_empty() {
+        bail!("empty snapshot frame payload");
     }
-    let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
-    if len == 0 || len > MAX_SNAPSHOT_FRAME_BYTES {
-        bail!("invalid snapshot frame length {len}");
-    }
-    let mut payload = vec![0_u8; len];
-    read_exact_retry_timeout(stream, &mut payload).context("read snapshot frame payload")?;
-    decode_frame_payload(&payload).map(Some)
-}
-
-/// Blocking read of the next frame (retries transient timeouts).
-pub fn read_frame_blocking<R: Read>(stream: &mut R) -> Result<SnapshotFrame> {
-    loop {
-        if let Some(frame) = try_read_frame(stream)? {
-            return Ok(frame);
-        }
-    }
-}
-
-fn read_exact_retry_timeout<R: Read>(stream: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
-    let mut retries = 0_u32;
-    while !buf.is_empty() {
-        match stream.read(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF mid-frame",
-                ));
-            }
-            Ok(n) => {
-                buf = &mut buf[n..];
-                retries = 0;
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::Interrupted
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                ) =>
-            {
-                retries += 1;
-                if retries > 240 {
-                    return Err(err);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-fn encode_frame_payload(frame: &SnapshotFrame) -> Result<Vec<u8>> {
-    match frame {
-        SnapshotFrame::Control(msg) => {
-            let json = serde_json::to_vec(msg).context("encode snapshot control msg")?;
-            let mut out = Vec::with_capacity(1 + json.len());
-            out.push(FRAME_KIND_CONTROL);
-            out.extend_from_slice(&json);
-            Ok(out)
-        }
-        SnapshotFrame::Manifest {
-            snapshot_id,
-            is_delta,
-            zstd_data,
-        } => {
-            let id_bytes = snapshot_id.as_bytes();
-            let mut out = Vec::with_capacity(1 + 1 + 4 + id_bytes.len() + 4 + zstd_data.len());
-            out.push(FRAME_KIND_MANIFEST);
-            out.push(u8::from(*is_delta));
-            out.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
-            out.extend_from_slice(id_bytes);
-            out.extend_from_slice(&(zstd_data.len() as u32).to_be_bytes());
-            out.extend_from_slice(zstd_data);
-            Ok(out)
-        }
-        SnapshotFrame::ManifestChunk {
-            snapshot_id,
-            seq,
-            zstd_data,
-        } => {
-            let id_bytes = snapshot_id.as_bytes();
-            let mut out = Vec::with_capacity(1 + 4 + id_bytes.len() + 4 + 4 + zstd_data.len());
-            out.push(FRAME_KIND_MANIFEST_CHUNK);
-            out.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
-            out.extend_from_slice(id_bytes);
-            out.extend_from_slice(&seq.to_be_bytes());
-            out.extend_from_slice(&(zstd_data.len() as u32).to_be_bytes());
-            out.extend_from_slice(zstd_data);
-            Ok(out)
-        }
-        SnapshotFrame::Pieces { pieces } => {
-            let est: usize = 5
-                + pieces
-                    .iter()
-                    .map(|p| 12 + p.path.len() + p.data.len())
-                    .sum::<usize>();
-            let mut out = Vec::with_capacity(est);
-            out.push(FRAME_KIND_PIECES);
-            out.extend_from_slice(&(pieces.len() as u32).to_be_bytes());
-            for p in pieces {
-                let pb = p.path.as_bytes();
-                out.extend_from_slice(&(pb.len() as u32).to_be_bytes());
-                out.extend_from_slice(pb);
-                out.extend_from_slice(&p.piece_index.to_be_bytes());
-                out.extend_from_slice(&(p.data.len() as u32).to_be_bytes());
-                out.extend_from_slice(&p.data);
-            }
-            Ok(out)
-        }
-    }
-}
-
-fn decode_frame_payload(payload: &[u8]) -> Result<SnapshotFrame> {
-    let (&kind, mut rest) = payload
-        .split_first()
-        .context("empty snapshot frame payload")?;
+    let kind = payload[0];
+    let body = &payload[1..];
     match kind {
         FRAME_KIND_CONTROL => {
             let msg: SnapshotControlMsg =
-                serde_json::from_slice(rest).context("decode snapshot control JSON")?;
+                serde_json::from_slice(body).context("decode SnapshotControlMsg")?;
             Ok(SnapshotFrame::Control(msg))
         }
-        FRAME_KIND_MANIFEST => {
-            if rest.is_empty() {
-                bail!("truncated manifest frame");
+        FRAME_KIND_FULL_BATCH_META => {
+            let raw = zstd_decompress_bounded(body, MAX_DECOMPRESSED_BATCH_BYTES)?;
+            Ok(SnapshotFrame::FullBatchMeta(decode_full_batch_raw(&raw)?))
+        }
+        FRAME_KIND_SMALL_FILES_BATCH => {
+            let raw = zstd_decompress_bounded(body, MAX_DECOMPRESSED_BATCH_BYTES)?;
+            Ok(SnapshotFrame::SmallFilesBatch(decode_small_files_raw(
+                &raw,
+            )?))
+        }
+        FRAME_KIND_LARGE_FILE_CHUNK => {
+            Ok(SnapshotFrame::LargeFileChunk(decode_large_chunk(body)?))
+        }
+        FRAME_KIND_INCR_DELETES_DIRS => {
+            let raw = zstd_decompress_bounded(body, MAX_DECOMPRESSED_BATCH_BYTES)?;
+            Ok(SnapshotFrame::IncrDeletesAndDirs(
+                decode_incr_deletes_dirs_raw(&raw)?,
+            ))
+        }
+        FRAME_KIND_PATCH_FILE_EXTENTS => {
+            Ok(SnapshotFrame::PatchFileExtents(decode_patch_extents(body)?))
+        }
+        other => bail!("unknown snapshot v3 frame kind: {other}"),
+    }
+}
+
+pub fn write_frame<W: Write>(writer: &mut W, frame: &SnapshotFrame) -> Result<()> {
+    let wire = encode_frame_bytes(frame)?;
+    writer.write_all(&wire)?;
+    writer.flush()?;
+    Ok(())
+}
+
+pub fn read_frame_blocking<R: Read>(reader: &mut R) -> Result<SnapshotFrame> {
+    let mut header = [0_u8; 8];
+    reader.read_exact(&mut header)?;
+    parse_frame_after_header(reader, &header)
+}
+
+/// Non-blocking / timeout-aware read: returns `Ok(None)` on `WouldBlock`/`TimedOut`
+/// BEFORE any header byte has been consumed.
+pub fn try_read_frame<R: Read>(reader: &mut R) -> Result<Option<SnapshotFrame>> {
+    let mut header = [0_u8; 8];
+    let mut read = 0;
+    while read < 8 {
+        match reader.read(&mut header[read..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snapshot peer disconnected",
+                )
+                .into());
             }
-            let is_delta = rest[0] != 0;
-            rest = &rest[1..];
-            let id_len = take_u32(&mut rest)? as usize;
-            let id_bytes = take_bytes(&mut rest, id_len)?;
-            let snapshot_id =
-                String::from_utf8(id_bytes.to_vec()).context("invalid UTF-8 snapshot_id")?;
-            let data_len = take_u32(&mut rest)? as usize;
-            let zstd_data = take_bytes(&mut rest, data_len)?.to_vec();
-            Ok(SnapshotFrame::Manifest {
-                snapshot_id,
-                is_delta,
-                zstd_data,
-            })
-        }
-        FRAME_KIND_MANIFEST_CHUNK => {
-            let id_len = take_u32(&mut rest)? as usize;
-            let id_bytes = take_bytes(&mut rest, id_len)?;
-            let snapshot_id =
-                String::from_utf8(id_bytes.to_vec()).context("invalid UTF-8 snapshot_id")?;
-            let seq = take_u32(&mut rest)?;
-            let data_len = take_u32(&mut rest)? as usize;
-            let zstd_data = take_bytes(&mut rest, data_len)?.to_vec();
-            Ok(SnapshotFrame::ManifestChunk {
-                snapshot_id,
-                seq,
-                zstd_data,
-            })
-        }
-        FRAME_KIND_PIECES => {
-            let count = take_u32(&mut rest)? as usize;
-            let mut pieces = Vec::with_capacity(count.min(4096));
-            for _ in 0..count {
-                let path_len = take_u32(&mut rest)? as usize;
-                let path_bytes = take_bytes(&mut rest, path_len)?;
-                let path =
-                    String::from_utf8(path_bytes.to_vec()).context("invalid UTF-8 piece path")?;
-                let piece_index = take_u32(&mut rest)?;
-                let data_len = take_u32(&mut rest)? as usize;
-                let data = take_bytes(&mut rest, data_len)?.to_vec();
-                pieces.push(PieceData {
-                    path,
-                    piece_index,
-                    data,
-                });
+            Ok(n) => read += n,
+            Err(err)
+                if read == 0
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(None);
             }
-            Ok(SnapshotFrame::Pieces { pieces })
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
         }
-        other => bail!("unknown snapshot frame kind {other}"),
+    }
+    Ok(Some(parse_frame_after_header(reader, &header)?))
+}
+
+fn parse_frame_after_header<R: Read>(reader: &mut R, header: &[u8; 8]) -> Result<SnapshotFrame> {
+    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    if magic != SNAPSHOT_FRAME_MAGIC {
+        bail!("invalid snapshot frame magic 0x{magic:08x}");
+    }
+    let payload_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if payload_len == 0 || payload_len > MAX_SNAPSHOT_FRAME_BYTES {
+        bail!("invalid snapshot frame length {payload_len}");
+    }
+    let mut payload = vec![0_u8; payload_len];
+    reader.read_exact(&mut payload)?;
+    decode_frame_payload(&payload)
+}
+
+// ============================================================================
+// Non-Blocking Full-Duplex Multiplexed TLS Frame Connection (`poll(2)`)
+// ============================================================================
+
+/// Single-owner full-duplex framed connection over `SslStream<TcpStream>`.
+///
+/// Switches the underlying `TcpStream` to non-blocking mode for the duration of
+/// a pipelined streaming session and restores blocking mode on `Drop`.
+pub struct NonBlockingFrameConn<'a> {
+    tls: &'a mut SslStream<TcpStream>,
+    read_header: [u8; 8],
+    read_header_pos: usize,
+    read_body: Vec<u8>,
+    read_body_pos: usize,
+    write_queue: VecDeque<Vec<u8>>,
+    write_pos: usize,
+    eof: bool,
+}
+
+impl<'a> NonBlockingFrameConn<'a> {
+    pub fn new(tls: &'a mut SslStream<TcpStream>) -> Result<Self> {
+        tls.get_ref()
+            .set_nonblocking(true)
+            .context("enable nonblocking mode on snapshot TLS socket")?;
+        Ok(Self {
+            tls,
+            read_header: [0_u8; 8],
+            read_header_pos: 0,
+            read_body: Vec::new(),
+            read_body_pos: 0,
+            write_queue: VecDeque::new(),
+            write_pos: 0,
+            eof: false,
+        })
+    }
+
+    pub fn enqueue(&mut self, frame: &SnapshotFrame) -> Result<usize> {
+        let wire = encode_frame_bytes(frame)?;
+        let len = wire.len();
+        self.write_queue.push_back(wire);
+        Ok(len)
+    }
+
+    pub fn enqueue_raw(&mut self, wire: Vec<u8>) {
+        self.write_queue.push_back(wire);
+    }
+
+    pub fn has_pending_writes(&self) -> bool {
+        !self.write_queue.is_empty()
+    }
+
+    pub fn pending_write_frames(&self) -> usize {
+        self.write_queue.len()
+    }
+
+    /// Drive outbound writes as far as the socket allows without blocking.
+    /// Returns total wire bytes written during this call.
+    pub fn drive_writes(&mut self) -> Result<usize> {
+        let mut written = 0_usize;
+        while let Some(front) = self.write_queue.front() {
+            match self.tls.write(&front[self.write_pos..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS write returned 0 bytes",
+                    )
+                    .into());
+                }
+                Ok(n) => {
+                    written += n;
+                    self.write_pos += n;
+                    if self.write_pos >= front.len() {
+                        self.write_queue.pop_front();
+                        self.write_pos = 0;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(written)
+    }
+
+    /// Try reading at most one complete frame without blocking.
+    /// Returns `Ok(None)` if no complete frame is available yet.
+    pub fn try_read_one(&mut self) -> Result<Option<SnapshotFrame>> {
+        if self.eof {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "snapshot peer closed connection",
+            )
+            .into());
+        }
+        loop {
+            if self.read_header_pos < 8 {
+                match self.tls.read(&mut self.read_header[self.read_header_pos..]) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "snapshot peer disconnected",
+                        )
+                        .into());
+                    }
+                    Ok(n) => {
+                        self.read_header_pos += n;
+                        if self.read_header_pos == 8 {
+                            let magic = u32::from_be_bytes([
+                                self.read_header[0],
+                                self.read_header[1],
+                                self.read_header[2],
+                                self.read_header[3],
+                            ]);
+                            if magic != SNAPSHOT_FRAME_MAGIC {
+                                bail!("invalid snapshot frame magic 0x{magic:08x}");
+                            }
+                            let payload_len = u32::from_be_bytes([
+                                self.read_header[4],
+                                self.read_header[5],
+                                self.read_header[6],
+                                self.read_header[7],
+                            ]) as usize;
+                            if payload_len == 0 || payload_len > MAX_SNAPSHOT_FRAME_BYTES {
+                                bail!("invalid snapshot frame length {payload_len}");
+                            }
+                            self.read_body = vec![0_u8; payload_len];
+                            self.read_body_pos = 0;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                match self.tls.read(&mut self.read_body[self.read_body_pos..]) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "snapshot peer disconnected mid-frame",
+                        )
+                        .into());
+                    }
+                    Ok(n) => {
+                        self.read_body_pos += n;
+                        if self.read_body_pos >= self.read_body.len() {
+                            let body = std::mem::take(&mut self.read_body);
+                            self.read_header_pos = 0;
+                            self.read_body_pos = 0;
+                            let frame = decode_frame_payload(&body)?;
+                            return Ok(Some(frame));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+    }
+
+    /// Wait up to `timeout_ms` for socket readability (or writability when
+    /// writes are queued). Returns immediately if OpenSSL already buffered
+    /// decrypted bytes internally (`ssl.pending() > 0`).
+    pub fn poll_wait(&self, timeout_ms: i32) {
+        if self.tls.ssl().pending() > 0 {
+            return;
+        }
+        let mut events = libc::POLLIN;
+        if self.has_pending_writes() {
+            events |= libc::POLLOUT;
+        }
+        let mut pfd = libc::pollfd {
+            fd: self.tls.get_ref().as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    }
+
+    /// Flush all queued outbound frames before leaving nonblocking mode.
+    pub fn flush_all(&mut self) -> Result<()> {
+        while self.has_pending_writes() {
+            self.drive_writes()?;
+            if self.has_pending_writes() {
+                self.poll_wait(20);
+            }
+        }
+        Ok(())
     }
 }
 
-fn take_u32(slice: &mut &[u8]) -> Result<u32> {
-    if slice.len() < 4 {
-        bail!("truncated u32 in snapshot frame");
+impl<'a> Drop for NonBlockingFrameConn<'a> {
+    fn drop(&mut self) {
+        let _ = self.tls.get_ref().set_nonblocking(false);
     }
-    let v = u32::from_be_bytes(slice[0..4].try_into().unwrap());
-    *slice = &slice[4..];
+}
+
+fn take_u8(data: &mut &[u8]) -> Result<u8> {
+    if data.is_empty() {
+        bail!("truncated binary record (u8)");
+    }
+    let v = data[0];
+    *data = &data[1..];
     Ok(v)
 }
 
-fn take_u64(slice: &mut &[u8]) -> Result<u64> {
-    if slice.len() < 8 {
-        bail!("truncated u64 in snapshot frame");
+fn take_u32(data: &mut &[u8]) -> Result<u32> {
+    if data.len() < 4 {
+        bail!("truncated binary record (u32)");
     }
-    let v = u64::from_be_bytes(slice[0..8].try_into().unwrap());
-    *slice = &slice[8..];
+    let v = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    *data = &data[4..];
     Ok(v)
 }
 
-fn take_i64(slice: &mut &[u8]) -> Result<i64> {
-    if slice.len() < 8 {
-        bail!("truncated i64 in snapshot frame");
+fn take_u64(data: &mut &[u8]) -> Result<u64> {
+    if data.len() < 8 {
+        bail!("truncated binary record (u64)");
     }
-    let v = i64::from_be_bytes(slice[0..8].try_into().unwrap());
-    *slice = &slice[8..];
+    let v = u64::from_be_bytes([
+        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+    ]);
+    *data = &data[8..];
     Ok(v)
 }
 
-fn take_bytes<'a>(slice: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
-    if slice.len() < len {
+fn take_i64(data: &mut &[u8]) -> Result<i64> {
+    Ok(take_u64(data)? as i64)
+}
+
+fn take_bytes<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    if data.len() < len {
         bail!(
-            "truncated byte slice in snapshot frame (want {len}, have {})",
-            slice.len()
+            "truncated binary record: need {len} bytes, have {}",
+            data.len()
         );
     }
-    let (head, tail) = slice.split_at(len);
-    *slice = tail;
-    Ok(head)
+    let slice = &data[..len];
+    *data = &data[len..];
+    Ok(slice)
 }
 
 #[cfg(test)]
@@ -675,137 +987,178 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn frame_roundtrip_control_manifest_chunk_and_pieces() {
-        let mut buf = Vec::new();
-        let f1 = SnapshotFrame::Control(SnapshotControlMsg::Ping {
-            seq: 42,
-            lease_snapshot_id: Some("snap-001".into()),
-        });
-        let f2 = SnapshotFrame::ManifestChunk {
-            snapshot_id: "snap-001".into(),
-            seq: 7,
-            zstd_data: vec![1, 2, 3, 4, 5],
-        };
-        let f3 = SnapshotFrame::Pieces {
-            pieces: vec![
-                PieceData {
-                    path: "dir/file.bin".into(),
-                    piece_index: 3,
-                    data: vec![0xab; 1024],
-                },
-                PieceData {
-                    path: "empty.bin".into(),
-                    piece_index: 0,
-                    data: Vec::new(),
-                },
-            ],
-        };
-        write_frame(&mut buf, &f1).unwrap();
-        write_frame(&mut buf, &f2).unwrap();
-        write_frame(&mut buf, &f3).unwrap();
+    fn v3_frames_roundtrip_control_batch_small_large_incr_and_patch() {
+        let mut wire = Vec::new();
+        let h1 = *blake3::hash(b"hello world").as_bytes();
+        let h2 = *blake3::hash(b"large chunk content").as_bytes();
 
-        let mut cur = Cursor::new(buf);
-        match read_frame_blocking(&mut cur).unwrap() {
-            SnapshotFrame::Control(SnapshotControlMsg::Ping {
-                seq,
-                lease_snapshot_id,
-            }) => {
-                assert_eq!(seq, 42);
-                assert_eq!(lease_snapshot_id.as_deref(), Some("snap-001"));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        match read_frame_blocking(&mut cur).unwrap() {
-            SnapshotFrame::ManifestChunk {
-                snapshot_id,
-                seq,
-                zstd_data,
-            } => {
-                assert_eq!(snapshot_id, "snap-001");
-                assert_eq!(seq, 7);
-                assert_eq!(zstd_data, vec![1, 2, 3, 4, 5]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        match read_frame_blocking(&mut cur).unwrap() {
-            SnapshotFrame::Pieces { pieces } => {
-                assert_eq!(pieces.len(), 2);
-                assert_eq!(pieces[0].path, "dir/file.bin");
-                assert_eq!(pieces[0].piece_index, 3);
-                assert_eq!(pieces[0].data.len(), 1024);
-                assert_eq!(pieces[1].path, "empty.bin");
-                assert!(pieces[1].data.is_empty());
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn binary_record_codec_and_giant_file_chunking_roundtrip() {
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-        let mut raw = Vec::new();
-        encode_binary_record(
-            &mut raw,
-            &BinaryManifestRecord::AddOrModDir {
-                path: "a/b".into(),
-                mode: 0o755,
-                mtime_ns: 123_456,
-            },
-        );
-        encode_binary_record(
-            &mut raw,
-            &BinaryManifestRecord::RemoveDir {
-                path: "old".into(),
-            },
-        );
-        encode_binary_record(
-            &mut raw,
-            &BinaryManifestRecord::RemoveFile {
-                path: "gone.txt".into(),
-            },
-        );
-        // Simulate a file with 105,000 pieces (> MAX_PIECES_PER_BINARY_RECORD = 100,000).
-        let huge_pieces = vec![0x77_u8; 105_000 * 20];
-        push_file_into_chunks(
-            &mut raw,
-            TARGET_MANIFEST_CHUNK_RAW_BYTES,
-            "giant.bin",
-            105_000 * 262_144,
-            0o644,
-            999,
-            [0xaa; 32],
-            &huge_pieces,
-            &mut |c| {
-                chunks.push(c.to_vec());
-                Ok(())
-            },
+        write_frame(
+            &mut wire,
+            &SnapshotFrame::Control(SnapshotControlMsg::SyncSnapshot {
+                target_snapshot_id: "snap-10".to_owned(),
+                owned_snapshot_ids: vec!["snap-01".to_owned(), "snap-05".to_owned()],
+                seed_verify: "mtime-size".to_owned(),
+                ignore_perms: true,
+                max_batch_entries: 1024,
+                max_batch_bytes: 64 * 1024 * 1024,
+            }),
         )
         .unwrap();
-        if !raw.is_empty() {
-            chunks.push(raw);
-        }
 
-        let mut all_recs = Vec::new();
-        for c in &chunks {
-            assert!(c.len() <= TARGET_MANIFEST_CHUNK_RAW_BYTES + 1024);
-            all_recs.extend(decode_binary_records(c).unwrap());
-        }
-        assert!(all_recs.iter().any(|r| matches!(
-            r,
-            BinaryManifestRecord::AddOrModFile {
-                path,
-                total_pieces: 105_000,
-                piece_hashes,
+        write_frame(
+            &mut wire,
+            &SnapshotFrame::FullBatchMeta(FullBatchMetaPayload {
+                batch_id: 7,
+                dirs: vec![BatchDirMeta {
+                    path: "a/b".to_owned(),
+                    mode: 0o755,
+                    mtime_ns: 1_700_000_000_123_456_789,
+                }],
+                files: vec![
+                    BatchFileMeta {
+                        path: "a/b/c.txt".to_owned(),
+                        size: 11,
+                        mode: 0o644,
+                        mtime_ns: 1_700_000_001_000_000_000,
+                        blake3: None,
+                    },
+                    BatchFileMeta {
+                        path: "a/b/d.bin".to_owned(),
+                        size: 19,
+                        mode: 0o644,
+                        mtime_ns: 1_700_000_002_000_000_000,
+                        blake3: Some(h2),
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+
+        write_frame(
+            &mut wire,
+            &SnapshotFrame::SmallFilesBatch(SmallFilesBatchPayload {
+                batch_id: 7,
+                items: vec![SmallFileItem {
+                    file_index: 0,
+                    path: "a/b/c.txt".to_owned(),
+                    mode: 0o644,
+                    mtime_ns: 1_700_000_001_000_000_000,
+                    blake3: h1,
+                    data: b"hello world".to_vec(),
+                }],
+            }),
+        )
+        .unwrap();
+
+        write_frame(
+            &mut wire,
+            &SnapshotFrame::LargeFileChunk(LargeFileChunkPayload {
+                batch_id: 7,
+                file_index: 1,
+                flags: CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST,
+                path: "a/b/d.bin".to_owned(),
+                total_size: 19,
+                mode: 0o644,
+                mtime_ns: 1_700_000_002_000_000_000,
+                offset: 0,
+                data: b"large chunk content".to_vec(),
+                file_blake3: Some(h2),
+            }),
+        )
+        .unwrap();
+
+        write_frame(
+            &mut wire,
+            &SnapshotFrame::IncrDeletesAndDirs(IncrDeletesAndDirsPayload {
+                removed_files: vec!["old.txt".to_owned()],
+                removed_dirs: vec!["old_dir".to_owned()],
+                dirs: vec![BatchDirMeta {
+                    path: "new_dir".to_owned(),
+                    mode: 0o755,
+                    mtime_ns: 12345,
+                }],
+            }),
+        )
+        .unwrap();
+
+        write_frame(
+            &mut wire,
+            &SnapshotFrame::PatchFileExtents(PatchFileExtentsPayload {
+                flags: CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST,
+                path: "big.img".to_owned(),
+                final_size: 16384,
+                mode: 0o644,
+                mtime_ns: 99999,
+                ranges: vec![
+                    ExtentPatchRange {
+                        kind: EXTENT_PATCH_DATA,
+                        offset: 4096,
+                        len: 4,
+                        data: b"ABCD".to_vec(),
+                    },
+                    ExtentPatchRange {
+                        kind: EXTENT_PATCH_HOLE,
+                        offset: 8192,
+                        len: 4096,
+                        data: Vec::new(),
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+
+        let mut cursor = Cursor::new(wire);
+        match read_frame_blocking(&mut cursor).unwrap() {
+            SnapshotFrame::Control(SnapshotControlMsg::SyncSnapshot {
+                target_snapshot_id,
+                owned_snapshot_ids,
                 ..
-            } if path == "giant.bin" && piece_hashes.len() == 100_000 * 20
-        )));
-        assert!(all_recs.iter().any(|r| matches!(
-            r,
-            BinaryManifestRecord::FilePiecesCont {
-                path,
-                offset_piece: 100_000,
-                piece_hashes,
-            } if path == "giant.bin" && piece_hashes.len() == 5_000 * 20
-        )));
+            }) => {
+                assert_eq!(target_snapshot_id, "snap-10");
+                assert_eq!(owned_snapshot_ids, vec!["snap-01", "snap-05"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match read_frame_blocking(&mut cursor).unwrap() {
+            SnapshotFrame::FullBatchMeta(b) => {
+                assert_eq!(b.batch_id, 7);
+                assert_eq!(b.dirs.len(), 1);
+                assert_eq!(b.files.len(), 2);
+                assert_eq!(b.files[0].blake3, None);
+                assert_eq!(b.files[1].blake3, Some(h2));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match read_frame_blocking(&mut cursor).unwrap() {
+            SnapshotFrame::SmallFilesBatch(s) => {
+                assert_eq!(s.items.len(), 1);
+                assert_eq!(s.items[0].data, b"hello world");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match read_frame_blocking(&mut cursor).unwrap() {
+            SnapshotFrame::LargeFileChunk(c) => {
+                assert_eq!(c.file_blake3, Some(h2));
+                assert_eq!(c.data, b"large chunk content");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match read_frame_blocking(&mut cursor).unwrap() {
+            SnapshotFrame::IncrDeletesAndDirs(d) => {
+                assert_eq!(d.removed_files, vec!["old.txt"]);
+                assert_eq!(d.removed_dirs, vec!["old_dir"]);
+                assert_eq!(d.dirs.len(), 1);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match read_frame_blocking(&mut cursor).unwrap() {
+            SnapshotFrame::PatchFileExtents(p) => {
+                assert_eq!(p.final_size, 16384);
+                assert_eq!(p.ranges.len(), 2);
+                assert_eq!(p.ranges[0].data, b"ABCD");
+                assert_eq!(p.ranges[1].kind, EXTENT_PATCH_HOLE);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

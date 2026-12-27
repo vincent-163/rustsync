@@ -1242,23 +1242,28 @@ textarea.code { width: 100%; min-height: 320px; font-family: var(--mono); font-s
     const s = d.snapshot;
     const nowMs = d.now_ms || Date.now();
     $('tabBtnSnapshots').style.display = 'inline-block';
-    $('snapKpiRole').textContent = s.role.toUpperCase();
-    $('snapKpiFs').textContent = `FS: ${s.fs_backend} · piece=${fmtBytes(s.piece_size)} · min_retain=${s.min_retain}`;
+    const syncMode = (s.active_op && s.active_op.sync_mode) || s.last_sync_mode || 'idle';
+    $('snapKpiRole').textContent = `${s.role.toUpperCase()} (${syncMode})`;
+    const seedInfo = s.seed_verify ? ` · seed=${s.seed_verify}` : '';
+    const baseInfo = s.last_base_snapshot_id ? ` · base=${s.last_base_snapshot_id}` : '';
+    $('snapKpiFs').textContent = `FS: ${s.fs_backend} · io=${s.io_concurrency || 1}${seedInfo} · min_retain=${s.min_retain}${baseInfo}`;
     $('snapKpiAlive').textContent = String((s.snapshots || []).length);
     $('snapKpiLatest').textContent = s.local_latest_id ? `Latest: ${s.local_latest_id}` : '等待首个快照';
     const pct = (s.stats.cow_savings_ratio * 100).toFixed(1) + '%';
     $('snapKpiSavings').textContent = pct;
-    $('snapKpiBytes').textContent = `CoW 复用 ${fmtBytes(s.stats.bytes_cloned_cow)} · 下载 ${fmtBytes(s.stats.bytes_downloaded)} · 上传 ${fmtBytes(s.stats.bytes_uploaded)}`;
+    $('snapKpiBytes').textContent = `CoW/Seed ${fmtBytes(s.stats.bytes_seeded_cow || s.stats.bytes_cloned_cow)} (${fmtNum(s.stats.files_seeded_cow || 0)}f) · 下载 ${fmtBytes(s.stats.bytes_downloaded)} · 上传 ${fmtBytes(s.stats.bytes_uploaded)}`;
     $('snapKpiCounts').textContent = `${s.stats.snapshots_published} / ${s.stats.snapshots_received} / ${s.stats.snapshots_expired_gc} / ${s.stats.snapshots_zero_transfer_skips}`;
-    $('snapKpiBch').textContent = `SUBVOL_DIFF=${s.stats.subvol_diff_builds} · EXTENT_DIFF=${s.stats.extent_diff_files} · 过期重试=${s.stats.snapshots_aborted_expired}`;
+    $('snapKpiBch').textContent = `SUBVOL_DIFF=${s.stats.subvol_diff_builds} · EXTENT_DIFF=${s.stats.extent_diff_files} · 全量流=${s.stats.full_streaming_syncs || 0} · 续传=${fmtNum(s.stats.files_resumed_xattr || 0)}`;
 
     if (s.active_op) {
+      const op = s.active_op;
       $('snapActiveCard').style.display = 'block';
-      $('snapActiveTitle').textContent = `${s.active_op.kind.toUpperCase()}: ${s.active_op.snapshot_id}`;
-      const p = s.active_op.total_bytes > 0 ? Math.min(100, (s.active_op.progress_bytes * 100) / s.active_op.total_bytes) : 0;
+      const baseTag = op.base_snapshot_id ? ` ← base ${op.base_snapshot_id}` : '';
+      $('snapActiveTitle').textContent = `${op.kind.toUpperCase()} [${op.sync_mode || 'v3'}]: ${op.snapshot_id}${baseTag}`;
+      const p = op.total_bytes > 0 ? Math.min(100, (op.progress_bytes * 100) / op.total_bytes) : 50;
       $('snapActiveBar').style.width = p.toFixed(1) + '%';
-      $('snapActiveBadge').textContent = p.toFixed(1) + '%';
-      $('snapActiveDetail').textContent = `${fmtBytes(s.active_op.progress_bytes)} / ${fmtBytes(s.active_op.total_bytes)} (${s.active_op.completed_pieces}/${s.active_op.total_pieces} pieces)`;
+      $('snapActiveBadge').textContent = op.total_bytes > 0 ? (p.toFixed(1) + '%') : `${fmtNum(op.files_processed || 0)} 文件`;
+      $('snapActiveDetail').textContent = `已处理 ${fmtNum(op.files_processed || 0)} 文件 / ${fmtNum(op.dirs_processed || 0)} 目录 · Seed CoW ${fmtNum(op.files_seeded_cow || 0)} (${fmtBytes(op.bytes_seeded_cow || 0)}) · 续传 ${fmtNum(op.files_resumed_xattr || 0)} · 下载 ${fmtNum(op.files_downloaded || 0)} (${fmtBytes(op.progress_bytes)}) · 速率 ${fmtBytes(op.rate_bps || 0)}/s`;
     } else {
       $('snapActiveCard').style.display = 'none';
     }

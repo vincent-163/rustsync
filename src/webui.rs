@@ -321,6 +321,21 @@ impl WebRuntimeState {
         &self.root
     }
 
+    /// Directory used for live Files Explorer browsing in zero-DB snapshot mode:
+    /// subscriber browses `<target>/latest` when present; publisher and normal
+    /// sync browse `self.root`.
+    pub fn browse_root(&self) -> PathBuf {
+        if let Some(snap) = self.snapshot_state() {
+            if snap.role == "subscriber" {
+                let latest = self.root.join("latest");
+                if latest.is_dir() {
+                    return latest;
+                }
+            }
+        }
+        self.root.clone()
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.root.join(".sync").join("rustsync-state.db")
     }
@@ -2058,12 +2073,15 @@ fn handle_tree(
     }
 
     // Merge immediate on-disk directory entries so excluded/ignored/not-yet-indexed
-    // directories and files can always be browsed and re-checked!
+    // directories and files (as well as zero-DB Snapshot Streaming v3 trees)
+    // can always be browsed live!
+    let browse_root = runtime.browse_root();
+    let is_snapshot_mode = runtime.snapshot_state().is_some();
     if show_disk {
         let abs_dir = if dir.is_empty() {
-            runtime.root().to_path_buf()
+            browse_root.clone()
         } else {
-            runtime.root().join(&dir)
+            browse_root.join(&dir)
         };
         if let Ok(rd) = fs::read_dir(&abs_dir) {
             for entry in rd.flatten().take(MAX_DISK_MERGE_ENTRIES) {
@@ -2109,7 +2127,11 @@ fn handle_tree(
                         is_dir,
                         in_db: false,
                         on_disk: true,
-                        state: "unindexed".to_owned(),
+                        state: if is_snapshot_mode {
+                            "active".to_owned()
+                        } else {
+                            "unindexed".to_owned()
+                        },
                         size,
                         file_count: 0,
                         dir_count: 0,
@@ -2282,16 +2304,26 @@ fn handle_entry(
 
     let selection = runtime.current_selection();
     let explanation = selection.explain_path(&path);
-    let abs = runtime.root().join(&path);
+    let abs = runtime.browse_root().join(&path);
     let disk_stx = bcachefs::statx_path(&abs).ok();
     let on_disk = disk_stx.is_some();
+    let is_snapshot_mode = runtime.snapshot_state().is_some();
 
     let db_path = runtime.db_path();
     let conn = open_readonly_connection(&db_path).ok();
 
     let mut db_record: Option<serde_json::Value> = None;
     let mut is_dir = disk_stx.as_ref().is_some_and(|s| s.is_dir());
-    let mut state_str = if on_disk { "unindexed" } else { "missing" }.to_owned();
+    let mut state_str = if on_disk {
+        if is_snapshot_mode {
+            "active"
+        } else {
+            "unindexed"
+        }
+    } else {
+        "missing"
+    }
+    .to_owned();
     let mut file_hash_str = String::new();
     let mut sync_file_hash_str = String::new();
 
